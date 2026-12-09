@@ -250,22 +250,154 @@ await step('the remaining parts can be sent in any order, and re-sent', async ()
   assert.equal(done.size, file.length);
 });
 await step('the stored file is byte-for-byte what was sent', async () => {
-  const res = await api(`/api/media/${upload.id}`, { secret });
+  const res = await api(`/api/uploads/${upload.id}/file`, { secret });
   assert.equal(res.status, 200);
   const stored = Buffer.from(await res.arrayBuffer());
   assert.equal(sha256(stored).toString('hex'), sha256(file).toString('hex'));
 });
 await step('byte ranges work, for video seeking', async () => {
-  const res = await api(`/api/media/${upload.id}`, { secret, headers: { range: 'bytes=1000-1999' } });
+  const res = await api(`/api/uploads/${upload.id}/file`, { secret, headers: { range: 'bytes=1000-1999' } });
   assert.equal(res.status, 206);
   assert.equal(res.headers.get('content-range'), `bytes 1000-1999/${file.length}`);
   assert.ok(Buffer.from(await res.arrayBuffer()).equals(file.subarray(1000, 2000)));
-  const tail = await api(`/api/media/${upload.id}`, { secret, headers: { range: 'bytes=-500' } });
+  const tail = await api(`/api/uploads/${upload.id}/file`, { secret, headers: { range: 'bytes=-500' } });
   assert.ok(Buffer.from(await tail.arrayBuffer()).equals(file.subarray(file.length - 500)));
 });
 await step('a file can only be fetched by whoever uploaded it, until albums hold photos', async () => {
-  await get(`/api/media/${upload.id}`, undefined, 401);
-  await get(`/api/media/${upload.id}`, owner.secret, 404);
+  await get(`/api/uploads/${upload.id}/file`, undefined, 401);
+  await get(`/api/uploads/${upload.id}/file`, owner.secret, 404);
+});
+
+// ---------- Photos, and who sees them ----------
+// A fixture family with awkward overlaps. Robin (the owner) is in every group. The second parent
+// is in none but Whole family: being a parent must not open a group.
+const smallUpload = async (as, contentType) => {
+  const bytes = randomBytes(2048);
+  const created = await post('/api/uploads', as, { size: bytes.length, contentType });
+  await expectJson(await api(created.targets[0].url, { method: 'PUT', secret: as, body: bytes, raw: true }), 200);
+  await post(`/api/uploads/${created.id}/complete`, as, undefined, 200);
+  return { id: created.id, bytes };
+};
+const addMedia = async (as, extra = {}, status = 201) => {
+  const kind = extra.kind ?? 'photo';
+  const stored = await smallUpload(as, kind === 'video' ? 'video/mp4' : 'image/jpeg');
+  const thumb = await smallUpload(as, 'image/jpeg');
+  const body = { kind, width: 4000, height: 3000, fileUploadId: stored.id, thumbUploadId: thumb.id, ...extra };
+  return { ...(await post(`/api/albums/${album.id}/media`, as, body, status)), body, bytes: stored.bytes, thumbBytes: thumb.bytes };
+};
+const timeline = (as, query = '') => get(`/api/albums/${album.id}/media${query}`, as);
+const sees = async (as, item) => (await timeline(as)).items.some((entry) => entry.id === item.id);
+const whoSees = async (item, people) => Object.fromEntries(await Promise.all(Object.entries(people).map(async ([name, person]) => [name, await sees(person.secret, item)])));
+
+const parent2 = await joinAs({ name: 'Second parent', role: 'admin' });
+const mum = await joinAs({ name: 'Nana Mum', groupIds: [groupId('Mum’s side')], canUpload: true });
+const dad = await joinAs({ name: 'Grandpa Dad', groupIds: [groupId('Dad’s side')] });
+const friend = await joinAs({ name: 'Family friend', canUpload: true });
+const everyone = { owner, parent2, mum, dad, friend };
+let forAll, forMums, forParents, fromMum;
+
+await step('adding a photo needs permission, finished uploads, and files of the right kind', async () => {
+  await post(`/api/albums/${album.id}/media`, dad.secret, { kind: 'photo', width: 1, height: 1 }, 403);
+  await post(`/api/albums/${album.id}/media`, owner.secret, { kind: 'photo', width: 1, height: 1, fileUploadId: 'nope', thumbUploadId: 'nope' }, 400);
+  const unfinished = await post('/api/uploads', owner.secret, { size: 10, contentType: 'image/jpeg' });
+  const thumb = await smallUpload(owner.secret, 'image/jpeg');
+  await post(`/api/albums/${album.id}/media`, owner.secret, { kind: 'photo', width: 1, height: 1, fileUploadId: unfinished.id, thumbUploadId: thumb.id }, 409);
+  const video = await smallUpload(owner.secret, 'video/mp4');
+  await post(`/api/albums/${album.id}/media`, owner.secret, { kind: 'photo', width: 1, height: 1, fileUploadId: video.id, thumbUploadId: thumb.id }, 400);
+  // Someone else's upload cannot be claimed.
+  await post(`/api/albums/${album.id}/media`, friend.secret, { kind: 'photo', width: 1, height: 1, fileUploadId: thumb.id, thumbUploadId: thumb.id }, 400);
+});
+await step('a photo shared with everyone reaches everyone, and its files come back intact', async () => {
+  forAll = await addMedia(owner.secret, { caption: '  First steps  ', takenAt: Date.UTC(2026, 10, 2) });
+  assert.deepEqual([forAll.caption, forAll.kind, forAll.mine, forAll.addedBy.name, forAll.audience], ['First steps', 'photo', true, 'Robin', 'everyone']);
+  assert.deepEqual(await whoSees(forAll, everyone), { owner: true, parent2: true, mum: true, dad: true, friend: true });
+  const stored = await api(forAll.file, { secret: dad.secret });
+  assert.ok(Buffer.from(await stored.arrayBuffer()).equals(forAll.bytes));
+  const thumb = await api(forAll.thumb, { secret: dad.secret });
+  assert.ok(Buffer.from(await thumb.arrayBuffer()).equals(forAll.thumbBytes));
+  assert.equal(thumb.headers.get('content-type'), 'image/jpeg');
+  await get(forAll.file, undefined, 401);
+  // What a viewer is told about someone else's photo does not include who else it is shared with.
+  const seenByDad = (await timeline(dad.secret)).items.find((entry) => entry.id === forAll.id);
+  assert.deepEqual([seenByDad.mine, seenByDad.canDelete, seenByDad.audience, seenByDad.groupIds], [false, false, undefined, undefined]);
+});
+await step('a photo shared with a group reaches only that group: being a parent does not open it', async () => {
+  forMums = await addMedia(owner.secret, { audience: 'groups', groupIds: [groupId('Mum’s side')], takenAt: Date.UTC(2026, 10, 3) });
+  assert.deepEqual(forMums.groupIds, [groupId('Mum’s side')]);
+  assert.deepEqual(await whoSees(forMums, { ...everyone, june }), { owner: true, parent2: false, mum: true, dad: false, friend: false, june: true });
+  for (const outsider of [parent2, dad, friend]) {
+    await get(`/api/media/${forMums.id}`, outsider.secret, 404);
+    await get(forMums.file, outsider.secret, 404);
+    await get(forMums.thumb, outsider.secret, 404);
+    await expectJson(await api(`/api/media/${forMums.id}`, { method: 'DELETE', secret: outsider.secret }), 404);
+  }
+});
+await step('a photo for parents only reaches the parents', async () => {
+  forParents = await addMedia(owner.secret, { audience: 'admins', takenAt: Date.UTC(2026, 10, 4) });
+  assert.deepEqual(await whoSees(forParents, everyone), { owner: true, parent2: true, mum: false, dad: false, friend: false });
+});
+await step('a member shares only with groups they are in, and always sees what they added', async () => {
+  await addMedia(mum.secret, { audience: 'groups', groupIds: [groupId('Dad’s side')] }, 400);
+  await addMedia(mum.secret, { audience: 'groups', groupIds: [] }, 400);
+  fromMum = await addMedia(mum.secret, { audience: 'admins', takenAt: Date.UTC(2026, 10, 5) });
+  assert.deepEqual(await whoSees(fromMum, everyone), { owner: true, parent2: true, mum: true, dad: false, friend: false });
+});
+await step('a photo carries a name only for people who can see that person', async () => {
+  const shared = await addMedia(mum.secret, { takenAt: Date.UTC(2026, 10, 6) });
+  const by = async (as) => (await timeline(as)).items.find((entry) => entry.id === shared.id).addedBy;
+  assert.equal((await by(june.secret)).name, 'Nana Mum');
+  assert.equal((await by(owner.secret)).name, 'Nana Mum');
+  // The friend can see the photo but shares no group with the person who added it.
+  assert.equal(await by(friend.secret), null);
+  assert.equal(await by(dad.secret), null);
+});
+await step('the timeline is newest first by when a photo was taken, a page at a time', async () => {
+  const all = (await timeline(owner.secret)).items;
+  assert.deepEqual(all.map((entry) => entry.takenAt), [...all.map((entry) => entry.takenAt)].sort((a, b) => b - a));
+  const seen = [];
+  let next = '';
+  do {
+    const page = await timeline(owner.secret, `?limit=2${next ? `&before=${next}` : ''}`);
+    assert.ok(page.items.length <= 2);
+    seen.push(...page.items.map((entry) => entry.id));
+    next = page.next;
+  } while (next);
+  assert.deepEqual(seen, all.map((entry) => entry.id));
+});
+await step('a date in the future is pulled back, so nothing sticks to the top', async () => {
+  const item = await addMedia(friend.secret, { takenAt: Date.UTC(2040, 0, 1) });
+  assert.ok(item.takenAt < Date.now() + 2 * 24 * 60 * 60 * 1000);
+});
+await step('sending the same file again returns the same photo, and uploads cannot be reused', async () => {
+  const again = await post(`/api/albums/${album.id}/media`, owner.secret, forAll.body, 200);
+  assert.equal(again.id, forAll.id);
+  const other = await smallUpload(owner.secret, 'image/jpeg');
+  await post(`/api/albums/${album.id}/media`, owner.secret, { ...forAll.body, fileUploadId: other.id }, 409);
+});
+await step('a video keeps its length', async () => {
+  const video = await addMedia(owner.secret, { kind: 'video', width: 1920, height: 1080, durationMs: 12_500 });
+  assert.deepEqual([video.kind, video.durationMs], ['video', 12_500]);
+  const part = await api(video.file, { secret: friend.secret, headers: { range: 'bytes=0-99' } });
+  assert.deepEqual([part.status, part.headers.get('content-type'), (await part.arrayBuffer()).byteLength], [206, 'video/mp4', 100]);
+});
+await step('people delete what they added; a parent can delete anything they can see', async () => {
+  await expectJson(await api(`/api/media/${forAll.id}`, { method: 'DELETE', secret: friend.secret }), 403);
+  await expectJson(await api(`/api/media/${fromMum.id}`, { method: 'DELETE', secret: mum.secret }), 200);
+  assert.equal(await sees(owner.secret, fromMum), false);
+  await expectJson(await api(`/api/media/${forAll.id}`, { method: 'DELETE', secret: parent2.secret }), 200);
+  assert.equal(await sees(dad.secret, forAll), false);
+  await get(forAll.file, owner.secret, 404);
+});
+await step('photos stay when the person who added them is removed, without their name', async () => {
+  const kept = await addMedia(friend.secret);
+  await expectJson(await api(`/api/albums/${album.id}/members/${friend.memberId}`, { method: 'DELETE', secret: owner.secret }), 200);
+  const item = (await timeline(owner.secret)).items.find((entry) => entry.id === kept.id);
+  assert.deepEqual([item.addedBy, item.mine], [null, false]);
+});
+await step('an album\'s photos are invisible from another album', async () => {
+  const other = (await get('/api/me', owner.secret)).albums.find((entry) => entry.name === 'Second album');
+  assert.deepEqual((await get(`/api/albums/${other.id}/media`, owner.secret)).items, []);
+  await get(`/api/albums/${other.id}/media`, mum.secret, 404);
 });
 
 // ---------- Passkeys, with a software authenticator standing in for the phone ----------

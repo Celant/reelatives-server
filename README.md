@@ -18,9 +18,10 @@ The app is closed source; this server is open so that anyone can read what it do
 | Sign-in with a device secret; passkeys for people who run albums | Done |
 | Albums, children, house rules | Done |
 | Invites: named or unnamed, single-use, a week long; new sign-in links | Done |
-| Groups, and the rule that members only see people they share a group with | Done for the member list |
-| Resumable uploads and ranged downloads | Done, but not yet attached to albums |
-| Photos, timeline, comments, reactions, push | Not started |
+| Groups, and the rule that members only see people they share a group with | Done |
+| Resumable uploads and ranged downloads | Done |
+| Photos and videos: timeline, who each one is shared with, delete | Done |
+| Comments, reactions, push | Not started |
 
 ## Run it on Cloudflare
 
@@ -108,7 +109,7 @@ npm install
 echo 'ADMIN_TOKEN=dev-admin-token' > .dev.vars
 npm run db:local     # creates the local D1 database
 npm run dev          # the Worker, at http://localhost:8787
-npm test             # in another terminal: 32 end-to-end checks
+npm test             # in another terminal: 45 end-to-end checks
 ```
 
 `npm test` drives a running server through the whole flow: owner set-up, an album with children and groups, named and unnamed invites, who can see whom, an interrupted upload, and a software passkey. Point it at any server with `node test/e2e.test.mjs <url> <admin-token>`. It passes against the Worker, the Node process and the Docker image.

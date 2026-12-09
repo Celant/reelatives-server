@@ -13,7 +13,7 @@ const MAX_UPLOAD_SIZE = 4 * 1024 * MIB;
 /** How many "send the next part here" answers one response carries. */
 const TARGETS_PER_RESPONSE = 32;
 
-interface UploadRow {
+export interface UploadRow {
   id: string;
   account_id: string;
   storage_key: string;
@@ -150,21 +150,29 @@ export function uploadRoutes(app: Hono<AppEnv>, p: Platform) {
     return c.json({ id: row.id, size });
   });
 
-  /** Downloads go through the server so every request is checked; the storage is never public. */
-  app.get('/api/media/:id', async (c) => {
+  /** Lets the uploader fetch their own finished upload. Everyone else reads files through /api/media. */
+  app.get('/api/uploads/:id/file', async (c) => {
     const row = await loadUpload(p, c);
     if (row.completed_at === null) throw new HttpError(404, 'Upload is not complete.');
-    const range = parseRange(c.req.header('range'), row.total_size);
-    const body = await p.storage.read(row.storage_key, range ?? undefined);
-    if (!body) throw new HttpError(404, 'File is missing from storage.');
-
-    const headers = new Headers({ 'content-type': row.content_type, 'accept-ranges': 'bytes', 'cache-control': 'private, no-store' });
-    if (range) {
-      headers.set('content-range', `bytes ${range.offset}-${range.offset + range.length - 1}/${row.total_size}`);
-      headers.set('content-length', String(range.length));
-      return new Response(body, { status: 206, headers });
-    }
-    headers.set('content-length', String(row.total_size));
-    return new Response(body, { headers });
+    return serveStored(p, c, row);
   });
+}
+
+/**
+ * Streams a stored file, or the byte range asked for, which is how video players seek.
+ * Downloads always come through here so that every request is checked; the storage is never public.
+ */
+export async function serveStored(p: Platform, c: Ctx, row: Pick<UploadRow, 'storage_key' | 'content_type' | 'total_size'>): Promise<Response> {
+  const range = parseRange(c.req.header('range'), row.total_size);
+  const body = await p.storage.read(row.storage_key, range ?? undefined);
+  if (!body) throw new HttpError(404, 'File is missing from storage.');
+
+  const headers = new Headers({ 'content-type': row.content_type, 'accept-ranges': 'bytes', 'cache-control': 'private, no-store' });
+  if (range) {
+    headers.set('content-range', `bytes ${range.offset}-${range.offset + range.length - 1}/${row.total_size}`);
+    headers.set('content-length', String(range.length));
+    return new Response(body, { status: 206, headers });
+  }
+  headers.set('content-length', String(row.total_size));
+  return new Response(body, { headers });
 }

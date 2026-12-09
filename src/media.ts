@@ -1,0 +1,237 @@
+import type { Hono } from 'hono';
+
+import { type MemberRow, ownGroups, requireMember } from './albums';
+import { type Platform, type Statement, statement } from './platform';
+import { serveStored, type UploadRow } from './uploads';
+import { type AppEnv, cleanText, type Ctx, HttpError, newId, now, readJson } from './util';
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const PAGE_SIZE = 60;
+const MAX_PAGE_SIZE = 200;
+const MAX_EDGE = 20_000;
+const MAX_CAPTION = 500;
+
+type Audience = 'everyone' | 'groups' | 'admins';
+
+interface MediaRow {
+  id: string;
+  album_id: string;
+  member_id: string | null;
+  kind: 'photo' | 'video';
+  file_upload_id: string;
+  thumb_upload_id: string;
+  width: number;
+  height: number;
+  duration_ms: number | null;
+  caption: string;
+  audience: Audience;
+  taken_at: number;
+  created_at: number;
+}
+
+/**
+ * The photo rule, as one SQL condition on `media m`: an item is visible to the person who added
+ * it, to everyone if it is shared with everyone, to parents if it is for parents only, and
+ * otherwise only to members of a group it is shared with. Being a parent opens no group.
+ *
+ * Every read of the media table goes through this, so there is one place to get it right.
+ */
+function visibleTo(viewer: MemberRow): { sql: string; params: (string | number)[] } {
+  return {
+    sql: `m.deleted_at IS NULL AND m.album_id = ? AND (
+        m.member_id = ?
+        OR m.audience = 'everyone'
+        OR (m.audience = 'admins' AND ? = 1)
+        OR (m.audience = 'groups' AND EXISTS (
+          SELECT 1 FROM media_groups mg JOIN group_members gm ON gm.group_id = mg.group_id
+          WHERE mg.media_id = m.id AND gm.member_id = ?))
+      )`,
+    params: [viewer.album_id, viewer.id, viewer.role === 'admin' ? 1 : 0, viewer.id],
+  };
+}
+
+/**
+ * The people rule, for putting a name on a photo: the viewer learns who added something only if
+ * they could see that person in the member list. Otherwise the photo simply has no name on it.
+ */
+async function visibleNames(p: Platform, viewer: MemberRow): Promise<Map<string, string | null>> {
+  const rows =
+    viewer.role === 'admin'
+      ? await p.db.all<{ id: string; name: string | null }>('SELECT id, name FROM members WHERE album_id = ?', viewer.album_id)
+      : await p.db.all<{ id: string; name: string | null }>(
+          `SELECT id, name FROM members WHERE album_id = ? AND (
+             id = ? OR role = 'admin'
+             OR id IN (SELECT member_id FROM group_members WHERE group_id IN (SELECT group_id FROM group_members WHERE member_id = ?)))`,
+          viewer.album_id,
+          viewer.id,
+          viewer.id,
+        );
+  return new Map(rows.map((row) => [row.id, row.name]));
+}
+
+async function present(p: Platform, viewer: MemberRow, rows: MediaRow[]) {
+  const names = await visibleNames(p, viewer);
+  // Who an item is shared with is only told to the person who chose it.
+  const mine = rows.filter((row) => row.member_id === viewer.id && row.audience === 'groups').map((row) => row.id);
+  const groupsOf = new Map<string, string[]>();
+  if (mine.length > 0) {
+    const links = await p.db.all<{ media_id: string; group_id: string }>(
+      `SELECT media_id, group_id FROM media_groups WHERE media_id IN (${mine.map(() => '?').join(',')})`,
+      ...mine,
+    );
+    for (const link of links) groupsOf.set(link.media_id, [...(groupsOf.get(link.media_id) ?? []), link.group_id]);
+  }
+  return rows.map((row) => {
+    const isMine = row.member_id === viewer.id;
+    return {
+      id: row.id,
+      kind: row.kind,
+      width: row.width,
+      height: row.height,
+      durationMs: row.duration_ms,
+      caption: row.caption,
+      takenAt: row.taken_at,
+      addedAt: row.created_at,
+      addedBy: row.member_id !== null && names.has(row.member_id) ? { id: row.member_id, name: names.get(row.member_id) ?? null } : null,
+      mine: isMine,
+      canDelete: isMine || viewer.role === 'admin',
+      ...(isMine ? { audience: row.audience, groupIds: groupsOf.get(row.id) ?? [] } : {}),
+      thumb: `/api/media/${row.id}/thumb`,
+      file: `/api/media/${row.id}/file`,
+    };
+  });
+}
+
+/** Finds one item the caller is allowed to see. Anything else looks like it does not exist. */
+async function requireMedia(p: Platform, c: Ctx): Promise<{ row: MediaRow; viewer: MemberRow }> {
+  const id = c.req.param('mediaId') ?? '';
+  const found = await p.db.first<{ album_id: string }>('SELECT album_id FROM media WHERE id = ? AND deleted_at IS NULL', id);
+  if (!found) throw new HttpError(404, 'Not found.');
+  const viewer = await requireMember(p, c, found.album_id).catch(() => null);
+  if (!viewer) throw new HttpError(404, 'Not found.');
+  const rule = visibleTo(viewer);
+  const row = await p.db.first<MediaRow>(`SELECT m.* FROM media m WHERE m.id = ? AND ${rule.sql}`, id, ...rule.params);
+  if (!row) throw new HttpError(404, 'Not found.');
+  return { row, viewer };
+}
+
+async function finishedUpload(p: Platform, c: Ctx, id: unknown, what: string, types: string[]): Promise<UploadRow> {
+  const row = typeof id === 'string' ? await p.db.first<UploadRow>('SELECT * FROM uploads WHERE id = ? AND account_id = ?', id, c.var.account.id) : null;
+  if (!row) throw new HttpError(400, `The ${what} upload was not found.`);
+  if (row.completed_at === null) throw new HttpError(409, `The ${what} has not finished uploading.`);
+  if (!types.some((type) => row.content_type.startsWith(type))) throw new HttpError(400, `The ${what} is not the right kind of file.`);
+  return row;
+}
+
+const wholeNumber = (value: unknown, min: number, max: number): number | null =>
+  typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max ? value : null;
+
+export function mediaRoutes(app: Hono<AppEnv>, p: Platform) {
+  /** The timeline, newest first, a page at a time. `before` is the `next` value of the previous page. */
+  app.get('/api/albums/:albumId/media', async (c) => {
+    const viewer = await requireMember(p, c, c.req.param('albumId'));
+    const limit = Math.min(Math.max(Number(c.req.query('limit')) || PAGE_SIZE, 1), MAX_PAGE_SIZE);
+    const rule = visibleTo(viewer);
+    const params = [...rule.params];
+    let cursor = '';
+    const before = /^(\d+)_([\w-]+)$/.exec(c.req.query('before') ?? '');
+    if (before) {
+      cursor = 'AND (m.taken_at < ? OR (m.taken_at = ? AND m.id < ?))';
+      params.push(Number(before[1]), Number(before[1]), before[2]);
+    }
+    const rows = await p.db.all<MediaRow>(`SELECT m.* FROM media m WHERE ${rule.sql} ${cursor} ORDER BY m.taken_at DESC, m.id DESC LIMIT ?`, ...params, limit + 1);
+    const page = rows.slice(0, limit);
+    const last = page[page.length - 1];
+    return c.json({ items: await present(p, viewer, page), next: rows.length > limit && last ? `${last.taken_at}_${last.id}` : null });
+  });
+
+  /**
+   * Adds one photo or video. The phone has already uploaded the file and a thumbnail; this ties
+   * them to the album and says who may see them. Sending the same file twice returns the first
+   * item, so a phone that lost its connection mid-request can simply ask again.
+   */
+  app.post('/api/albums/:albumId/media', async (c) => {
+    const member = await requireMember(p, c, c.req.param('albumId'));
+    if (member.role !== 'admin' && member.can_upload !== 1) throw new HttpError(403, 'You can’t add photos to this album.');
+    const body = await readJson<Record<string, unknown>>(c);
+
+    const kind = body.kind === 'video' ? 'video' : body.kind === 'photo' ? 'photo' : null;
+    if (!kind) throw new HttpError(400, 'kind must be photo or video.');
+    const width = wholeNumber(body.width, 1, MAX_EDGE);
+    const height = wholeNumber(body.height, 1, MAX_EDGE);
+    if (!width || !height) throw new HttpError(400, 'width and height are required.');
+    const durationMs = kind === 'video' ? wholeNumber(body.durationMs, 0, 24 * 60 * 60 * 1000) : null;
+    // A date in the future would pin an item to the top of the timeline for good.
+    const takenAt = Math.min(wholeNumber(body.takenAt, 1, Number.MAX_SAFE_INTEGER) ?? now(), now() + DAY_MS);
+    const caption = cleanText(body.caption, MAX_CAPTION) ?? '';
+
+    const audience: Audience = body.audience === 'groups' || body.audience === 'admins' ? body.audience : 'everyone';
+    let groupIds: string[] = [];
+    if (audience === 'groups') {
+      // Only groups the uploader is in: the others do not exist as far as they can tell.
+      const own = new Set((await ownGroups(p, member.id)).map((group) => group.id));
+      groupIds = Array.isArray(body.groupIds) ? [...new Set(body.groupIds.filter((id): id is string => typeof id === 'string'))] : [];
+      if (groupIds.length === 0 || groupIds.some((id) => !own.has(id))) throw new HttpError(400, 'Choose groups you belong to.');
+    }
+
+    const file = await finishedUpload(p, c, body.fileUploadId, kind, kind === 'video' ? ['video/'] : ['image/']);
+    const thumb = await finishedUpload(p, c, body.thumbUploadId, 'thumbnail', ['image/']);
+    if (file.id === thumb.id) throw new HttpError(400, 'The file and its thumbnail must be separate uploads.');
+
+    const existing = await p.db.first<MediaRow>('SELECT m.* FROM media m WHERE m.file_upload_id = ? AND m.member_id = ? AND m.deleted_at IS NULL', file.id, member.id);
+    if (existing) return c.json((await present(p, member, [existing]))[0]);
+    if (await p.db.first('SELECT 1 FROM media WHERE file_upload_id IN (?, ?) OR thumb_upload_id IN (?, ?)', file.id, thumb.id, file.id, thumb.id)) {
+      throw new HttpError(409, 'That upload has already been used.');
+    }
+
+    const id = newId();
+    const statements: Statement[] = [
+      statement(
+        `INSERT INTO media (id, album_id, member_id, kind, file_upload_id, thumb_upload_id, width, height, duration_ms, caption, audience, taken_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id,
+        member.album_id,
+        member.id,
+        kind,
+        file.id,
+        thumb.id,
+        width,
+        height,
+        durationMs,
+        caption,
+        audience,
+        takenAt,
+        now(),
+      ),
+      ...groupIds.map((groupId) => statement('INSERT INTO media_groups (media_id, group_id) VALUES (?, ?)', id, groupId)),
+    ];
+    await p.db.batch(statements);
+    const row = await p.db.first<MediaRow>('SELECT m.* FROM media m WHERE m.id = ?', id);
+    return c.json((await present(p, member, [row!]))[0], 201);
+  });
+
+  app.get('/api/media/:mediaId', async (c) => {
+    const { row, viewer } = await requireMedia(p, c);
+    return c.json((await present(p, viewer, [row]))[0]);
+  });
+
+  for (const [path, column] of [
+    ['file', 'file_upload_id'],
+    ['thumb', 'thumb_upload_id'],
+  ] as const) {
+    app.get(`/api/media/:mediaId/${path}`, async (c) => {
+      const { row } = await requireMedia(p, c);
+      const upload = await p.db.first<UploadRow>('SELECT * FROM uploads WHERE id = ?', row[column]);
+      if (!upload) throw new HttpError(404, 'Not found.');
+      return serveStored(p, c, upload);
+    });
+  }
+
+  /** The person who added something can delete it, and so can a parent who can see it. */
+  app.delete('/api/media/:mediaId', async (c) => {
+    const { row, viewer } = await requireMedia(p, c);
+    if (row.member_id !== viewer.id && viewer.role !== 'admin') throw new HttpError(403, 'You can only delete what you added.');
+    await p.db.run('UPDATE media SET deleted_at = ? WHERE id = ?', now(), row.id);
+    return c.json({ deleted: row.id });
+  });
+}

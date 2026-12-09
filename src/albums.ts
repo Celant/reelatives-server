@@ -7,7 +7,7 @@ import { type AppEnv, cleanText, type Ctx, HttpError, inviteLink, newId, now, re
 const MAX_CHILDREN = 20;
 const MAX_GROUPS = 20;
 
-interface MemberRow {
+export interface MemberRow {
   id: string;
   album_id: string;
   account_id: string | null;
@@ -76,7 +76,7 @@ function insertGroup(albumId: string, name: string, creatorId: string, isEveryon
 }
 
 /** Groups the member belongs to. Nobody, admins included, can see a group they are not in. */
-async function ownGroups(p: Platform, memberId: string) {
+export async function ownGroups(p: Platform, memberId: string) {
   const rows = await p.db.all<{ id: string; name: string; is_everyone: number }>(
     `SELECT g.id, g.name, g.is_everyone FROM share_groups g JOIN group_members gm ON gm.group_id = g.id
      WHERE gm.member_id = ? ORDER BY g.is_everyone DESC, g.created_at, g.rowid`,
@@ -305,6 +305,8 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
       statement('UPDATE members SET invited_by = NULL WHERE invited_by = ?', member.id),
       statement('DELETE FROM invites WHERE member_id = ?', member.id),
       statement('DELETE FROM group_members WHERE member_id = ?', member.id),
+      // What they added stays in the album, without their name on it.
+      statement('UPDATE media SET member_id = NULL WHERE member_id = ?', member.id),
       statement('DELETE FROM members WHERE id = ?', member.id),
     ];
     if (member.account_id) {

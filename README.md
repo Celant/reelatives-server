@@ -18,7 +18,7 @@ The app is closed source; this server is open so that anyone can read what it do
 | Sign-in with a device secret; passkeys for people who run albums | Done |
 | Albums, children, house rules | Done |
 | Invites: named or unnamed, single-use, a week long; new sign-in links | Done |
-| Groups, and the rule that members only see people they share a group with | Done |
+| Groups for sharing with part of the family, and keep-apart rules for who cannot see whom | Done |
 | Resumable uploads and ranged downloads | Done |
 | Photos and videos: timeline, who each one is shared with, delete | Done |
 | Comments, reactions, push | Not started |

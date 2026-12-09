@@ -6,6 +6,7 @@ import { mediaRoutes } from './media';
 import { pageRoutes } from './pages';
 import { passkeyLoginRoutes, passkeyRegisterRoutes } from './passkeys';
 import type { Platform } from './platform';
+import { pushRoutes } from './push';
 import { uploadRoutes } from './uploads';
 import { type AppEnv, HttpError } from './util';
 
@@ -36,6 +37,7 @@ export function createApp(p: Platform): Hono<AppEnv> {
   });
   albumRoutes(app, p);
   passkeyRegisterRoutes(app, p);
+  pushRoutes(app, p);
   uploadRoutes(app, p);
   mediaRoutes(app, p);
 

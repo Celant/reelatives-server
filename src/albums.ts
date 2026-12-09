@@ -449,6 +449,7 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
       // What they added stays in the album, without their name on it.
       statement('UPDATE media SET member_id = NULL WHERE member_id = ?', member.id),
       ...forgetMember(member.id),
+      statement('DELETE FROM push_sent WHERE member_id = ?', member.id),
       statement('DELETE FROM members WHERE id = ?', member.id),
     ];
     if (member.account_id) {

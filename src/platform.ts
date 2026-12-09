@@ -53,6 +53,8 @@ export interface Config {
   androidPackage: string;
   androidCertSha256: string[];
   passkeyExtraOrigins: string[];
+  /** Where notifications are sent for delivery to phones: Expo's push service. Empty when a server sets PUSH_URL=off. */
+  pushUrl: string;
   appStoreUrl: string;
   playStoreUrl: string;
   /** Lets whoever runs the server mint an owner link from the command line. */
@@ -89,5 +91,6 @@ export function readConfig(vars: Record<string, unknown>): Config {
     appStoreUrl: text('APP_STORE_URL'),
     playStoreUrl: text('PLAY_STORE_URL'),
     adminToken: text('ADMIN_TOKEN') || null,
+    pushUrl: text('PUSH_URL') === 'off' ? '' : text('PUSH_URL') || 'https://exp.host/--/api/v2/push/send',
   };
 }

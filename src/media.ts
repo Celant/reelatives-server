@@ -2,6 +2,7 @@ import type { Hono } from 'hono';
 
 import { type MemberRow, ownGroups, requireMember } from './albums';
 import { type Platform, type Statement, statement } from './platform';
+import { notify } from './push';
 import { socialCounts, socialRoutes, visiblePerson } from './social';
 import { serveStored, type UploadRow } from './uploads';
 import { type AppEnv, cleanText, type Ctx, HttpError, newId, now, readJson } from './util';
@@ -61,6 +62,34 @@ async function visibleNames(p: Platform, viewer: MemberRow): Promise<Map<string,
   const rule = visiblePerson(viewer, 'id');
   const rows = await p.db.all<{ id: string; name: string | null }>(`SELECT id, name FROM members WHERE album_id = ? AND ${rule.sql}`, viewer.album_id, ...rule.params);
   return new Map(rows.map((row) => [row.id, row.name]));
+}
+
+/**
+ * Tells the people who can now see an item, apart from whoever just acted. Something waiting for
+ * the parents says who added it, because parents see everyone. Anything else names nobody: a
+ * person kept apart from whoever added it still gets the photo, without the name.
+ */
+async function announce(p: Platform, row: MediaRow, actor: MemberRow): Promise<void> {
+  const album = await p.db.first<{ name: string }>('SELECT name FROM albums WHERE id = ?', row.album_id);
+  const who =
+    row.audience === 'everyone'
+      ? '1 = 1'
+      : row.audience === 'admins'
+        ? "m.role = 'admin'"
+        : 'EXISTS (SELECT 1 FROM media_groups mg JOIN group_members gm ON gm.group_id = mg.group_id WHERE mg.media_id = ? AND gm.member_id = m.id)';
+  const people = await p.db.all<{ id: string }>(
+    `SELECT m.id FROM members m WHERE m.album_id = ? AND m.account_id IS NOT NULL AND m.id != ? AND ${who}`,
+    row.album_id,
+    actor.id,
+    ...(row.audience === 'groups' ? [row.id] : []),
+  );
+  const ids = people.map((person) => person.id);
+  const title = album?.name ?? 'Reelatives';
+  if (row.waiting === 1) {
+    await notify(p, ids, 'waiting', { title, body: `${actor.name ?? 'A relative'} added something for you to look at.`, url: `/album/${row.album_id}/waiting` });
+  } else if (row.audience !== 'admins') {
+    await notify(p, ids, 'new', { title, body: 'There is something new to see.', url: `/album/${row.album_id}` });
+  }
 }
 
 async function present(p: Platform, viewer: MemberRow, rows: MediaRow[]) {
@@ -224,6 +253,7 @@ export function mediaRoutes(app: Hono<AppEnv>, p: Platform) {
     ];
     await p.db.batch(statements);
     const row = await p.db.first<MediaRow>('SELECT m.* FROM media m WHERE m.id = ?', id);
+    await announce(p, row!, member);
     return c.json((await present(p, member, [row!]))[0], 201);
   });
 
@@ -273,6 +303,8 @@ export function mediaRoutes(app: Hono<AppEnv>, p: Platform) {
     if (statements.length === 0) throw new HttpError(400, 'Nothing to change.');
     await p.db.batch(statements);
     const changed = await p.db.first<MediaRow>('SELECT m.* FROM media m WHERE m.id = ?', row.id);
+    // Passing something on to more people is news to them. Rewording a caption is not.
+    if (body.audience !== undefined && changed!.audience !== row.audience) await announce(p, changed!, viewer);
     return c.json((await present(p, viewer, [changed!]))[0]);
   });
 

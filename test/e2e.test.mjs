@@ -1,6 +1,7 @@
 // End-to-end checks of a running server, whichever way it is run.
 // Usage: node test/e2e.test.mjs [serverUrl] [adminToken]
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { createHash, createSign, generateKeyPairSync, randomBytes } from 'node:crypto';
 
 const SERVER = (process.argv[2] ?? 'http://localhost:8787').replace(/\/$/, '');
@@ -732,6 +733,46 @@ await step('a person lists their own passkeys and can remove one, which stops it
   await expectJson(await api(`/api/passkeys/${mine[0].id}`, { method: 'DELETE', secret: owner.secret }), 200);
   assert.equal((await get('/api/me', owner.secret)).account.hasPasskey, false);
   await post('/api/passkeys/login/options', undefined, undefined, 404);
+});
+
+// ---------- Notifications ----------
+// When the server under test was started with PUSH_URL pointing here, what it sends is checked too.
+const capturePort = Number(process.env.PUSH_CAPTURE_PORT) || 0;
+const sent = [];
+const capture = capturePort
+  ? createServer((req, res) => {
+      let raw = '';
+      req.on('data', (chunk) => (raw += chunk));
+      req.on('end', () => {
+        const messages = JSON.parse(raw);
+        sent.push(...messages);
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ data: messages.map(() => ({ status: 'ok' })) }));
+      });
+    }).listen(capturePort)
+  : null;
+const put = async (path, secret, body, status = 200) => expectJson(await api(path, { method: 'PUT', secret, body }), status);
+
+await step('a device registers where to be notified, and nonsense is refused', async () => {
+  await put('/api/push-token', owner.secret, { token: 'ExponentPushToken[owner-phone]' });
+  await put('/api/push-token', june.secret, { token: 'ExponentPushToken[june-phone]' });
+  await put('/api/push-token', june.secret, { token: 'https://example.com/' }, 400);
+  await put('/api/push-token', undefined, { token: 'ExponentPushToken[x]' }, 401);
+});
+await step('a relative adding something tells the parents once, and passing it on tells the family without a name', async () => {
+  const first = await addMedia(mum.secret, {});
+  await addMedia(mum.secret, {});
+  await expectJson(await api(`/api/media/${first.id}`, { method: 'PATCH', secret: owner.secret, body: { audience: 'everyone' } }), 200);
+  if (capture) {
+    const toOwner = sent.filter((message) => message.to === 'ExponentPushToken[owner-phone]');
+    assert.equal(toOwner.length, 1, 'two uploads in a row make one notification');
+    assert.match(toOwner[0].body, /added something/);
+    assert.equal(toOwner[0].data.url, `/album/${album.id}/waiting`);
+    const toJune = sent.filter((message) => message.to === 'ExponentPushToken[june-phone]');
+    assert.equal(toJune.length, 1);
+    assert.doesNotMatch(toJune[0].body, /Josh|June|Pete/);
+    capture.close();
+  }
 });
 
 console.log(`\n${passed} checks passed.`);

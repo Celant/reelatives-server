@@ -78,6 +78,7 @@ Environment variables for Node and Docker; `vars` in `wrangler.jsonc` on Cloudfl
 | `OPEN_SIGNUP` | `false` | `true` lets anyone create an account and an album. Leave off for a family's own server. |
 | `ADMIN_TOKEN` | none | Enables the owner-link command above. On Cloudflare, set it as a secret. |
 | `LINK_HOST` | the published app's link host | Host of the invite link page and the passkey domain. It has to match the host built into the app, so leave it alone unless you build the app yourself. |
+| `PUSH_URL` | Expo's push service | Where notifications are handed over for delivery to phones. They say only that there is something new and the album's name. Set to `off` to send none. |
 | `APPLE_APP_ID`, `ANDROID_PACKAGE`, `ANDROID_CERT_SHA256`, `PASSKEY_EXTRA_ORIGINS` | the published app's values | Identity of the app, served in the files iOS and Android read to open invite links in the app. Only the link host's own server needs them. Never put the Android debug key's fingerprint here, because that key is public. |
 | `APP_STORE_URL`, `PLAY_STORE_URL` | none | Store pages the invite link page sends people to. Only the link host's own server needs them. |
 | `DATA_DIR`, `PORT` | `./data`, `8787` | Node and Docker only. |
@@ -109,7 +110,7 @@ npm install
 echo 'ADMIN_TOKEN=dev-admin-token' > .dev.vars
 npm run db:local     # creates the local D1 database
 npm run dev          # the Worker, at http://localhost:8787
-npm test             # in another terminal: 58 end-to-end checks
+npm test             # in another terminal: 60 end-to-end checks
 ```
 
 `npm test` drives a running server through the whole flow: owner set-up, an album with children and groups, named and unnamed invites, who can see whom, an interrupted upload, and a software passkey. Point it at any server with `node test/e2e.test.mjs <url> <admin-token>`. It passes against the Worker, the Node process and the Docker image.

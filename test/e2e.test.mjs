@@ -1,0 +1,371 @@
+// End-to-end checks of a running server, whichever way it is run.
+// Usage: node test/e2e.test.mjs [serverUrl] [adminToken]
+import assert from 'node:assert/strict';
+import { createHash, createSign, generateKeyPairSync, randomBytes } from 'node:crypto';
+
+const SERVER = (process.argv[2] ?? 'http://localhost:8787').replace(/\/$/, '');
+const ADMIN_TOKEN = process.argv[3] ?? process.env.ADMIN_TOKEN ?? 'dev-admin-token';
+const MIB = 1024 * 1024;
+
+const b64url = (buf) => Buffer.from(buf).toString('base64url');
+const sha256 = (data) => createHash('sha256').update(data).digest();
+
+function api(path, { method = 'GET', secret, body, headers = {}, raw } = {}) {
+  return fetch(path.startsWith('http') ? path : SERVER + path, {
+    method,
+    headers: {
+      ...(secret ? { authorization: `Bearer ${secret}` } : {}),
+      ...(body !== undefined && !raw ? { 'content-type': 'application/json' } : {}),
+      ...headers,
+    },
+    body: body === undefined ? undefined : raw ? body : JSON.stringify(body),
+  });
+}
+const expectJson = async (res, status) => {
+  const body = await res.json();
+  assert.equal(res.status, status, `expected ${status}, got ${res.status}: ${JSON.stringify(body)}`);
+  return body;
+};
+const get = async (path, secret, status = 200) => expectJson(await api(path, { secret }), status);
+const post = async (path, secret, body, status = 201) => expectJson(await api(path, { method: 'POST', secret, body: body ?? {} }), status);
+const tokenOf = (link) => link.slice(link.lastIndexOf('/') + 1);
+
+let passed = 0;
+async function step(name, fn) {
+  await fn();
+  passed++;
+  console.log(`  ok  ${name}`);
+}
+
+console.log(`Testing ${SERVER}`);
+
+// ---------- Discovery and pages ----------
+let info;
+await step('discovery endpoint describes the server', async () => {
+  info = await get('/.well-known/reelatives');
+  assert.equal(info.product, 'reelatives');
+  assert.equal(info.apiLevel, 1);
+  assert.ok(info.linkHost);
+});
+await step('app-link files, the invite page and the pick-up page are served', async () => {
+  const aasa = await get('/.well-known/apple-app-site-association');
+  assert.equal(aasa.applinks.details[0].components[0]['/'], '/join');
+  assert.ok(aasa.webcredentials.apps[0].endsWith('io.outpostgroup.reelatives'));
+  await get('/.well-known/assetlinks.json');
+  for (const path of ['/join', '/pickup']) {
+    const page = await api(path);
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), /reelatives:\/\/join#/);
+  }
+});
+
+// ---------- The owner ----------
+let owner;
+await step('an owner link needs the admin token', async () => {
+  await expectJson(await api('/api/admin/owner-link', { method: 'POST', headers: { 'x-admin-token': 'wrong' } }), 403);
+});
+await step('the owner link sets up the person who runs the server, once', async () => {
+  const { link } = await expectJson(await api('/api/admin/owner-link', { method: 'POST', headers: { 'x-admin-token': ADMIN_TOKEN } }), 201);
+  assert.ok(link.startsWith(`https://${info.linkHost}/join#`), link);
+  const token = tokenOf(link);
+  assert.equal((await get(`/api/invites/${token}`)).kind, 'owner');
+  owner = await post('/api/join', undefined, { token, deviceName: 'Test phone' });
+  assert.ok(owner.secret.length >= 43);
+  await post('/api/join', undefined, { token }, 410);
+  await get(`/api/invites/${token}`, undefined, 410);
+});
+await step('once claimed, the front page no longer offers the server to visitors', async () => {
+  const front = await (await api('/')).text();
+  assert.doesNotMatch(front, /join#/);
+});
+await step('the device secret signs in; anything else is rejected', async () => {
+  const me = await get('/api/me', owner.secret);
+  assert.equal(me.account.id, owner.accountId);
+  assert.equal(me.account.isOwner, true);
+  assert.equal(me.account.canCreateAlbums, true);
+  await get('/api/me', undefined, 401);
+  await get('/api/me', 'not-a-real-secret', 401);
+  await post('/api/albums', undefined, { name: 'X', myName: 'Y' }, 401);
+});
+await step('strangers cannot start an album on a server that is not open', async () => {
+  if (info.openSignup) return;
+  await post('/api/signup', undefined, {}, 403);
+});
+
+// ---------- An album ----------
+let album;
+const groupId = (name) => album.groups.find((group) => group.name === name).id;
+await step('creating an album sets up its children and groups in one go', async () => {
+  await post('/api/albums', owner.secret, { name: 'Carter family', myName: 'Robin', children: [{ nickname: 'Mia', birthday: '2024-09-04', dueDate: '2027-03' }] }, 400);
+  album = await post('/api/albums', owner.secret, {
+    name: 'Carter family',
+    myName: 'Robin',
+    houseRules: 'Please don’t post these photos anywhere else.',
+    children: [{ nickname: 'Mia', birthday: '2024-09-04' }, { nickname: 'Baby', dueDate: '2027-03' }],
+    groups: ['Mum’s side', 'Dad’s side'],
+  });
+  assert.deepEqual(album.children.map((child) => [child.nickname, child.birthday, child.dueDate]), [['Mia', '2024-09-04', null], ['Baby', null, '2027-03']]);
+  assert.deepEqual(album.groups.map((group) => group.name), ['Whole family', 'Mum’s side', 'Dad’s side']);
+  assert.equal(album.groups[0].isEveryone, true);
+  assert.deepEqual([album.me.name, album.me.role, album.me.canUpload], ['Robin', 'admin', true]);
+  const me = await get('/api/me', owner.secret);
+  assert.ok(me.albums.some((entry) => entry.id === album.id && entry.name === 'Carter family'));
+});
+await step('children can be added, corrected and removed', async () => {
+  let detail = await post(`/api/albums/${album.id}/children`, owner.secret, { nickname: 'Tom' });
+  const tom = detail.children.find((child) => child.nickname === 'Tom');
+  detail = await expectJson(await api(`/api/albums/${album.id}/children/${tom.id}`, { method: 'PATCH', secret: owner.secret, body: { nickname: 'Tommy', birthday: '2022-01-15' } }), 200);
+  assert.equal(detail.children.find((child) => child.id === tom.id).birthday, '2022-01-15');
+  detail = await expectJson(await api(`/api/albums/${album.id}/children/${tom.id}`, { method: 'DELETE', secret: owner.secret }), 200);
+  assert.equal(detail.children.length, 2);
+});
+
+// ---------- Invites ----------
+const invite = (body) => post(`/api/albums/${album.id}/invites`, owner.secret, body);
+const joinAs = async (inviteBody, joinBody = {}) => {
+  const created = await invite(inviteBody);
+  const session = await post('/api/join', undefined, { token: tokenOf(created.link), deviceName: 'Test phone', ...joinBody });
+  return { ...session, memberId: created.memberId };
+};
+let june;
+await step('an invite says who it is from and what the house rules are, before joining', async () => {
+  const created = await invite({ name: 'Grandma June', groupIds: [groupId('Mum’s side')] });
+  const preview = await get(`/api/invites/${tokenOf(created.link)}`);
+  assert.deepEqual(
+    [preview.kind, preview.invitedBy, preview.albumName, preview.memberName, preview.returning],
+    ['member', 'Robin', 'Carter family', 'Grandma June', false],
+  );
+  assert.match(preview.houseRules, /anywhere else/);
+  assert.equal(preview.albumId, album.id);
+  june = { ...(await post('/api/join', undefined, { token: tokenOf(created.link), deviceName: 'iPhone' })), memberId: created.memberId };
+  assert.equal(june.albumId, album.id);
+  await post('/api/join', undefined, { token: tokenOf(created.link) }, 410);
+});
+let pete;
+await step('an invite with no name lets the person name themselves', async () => {
+  const created = await invite({ groupIds: [groupId('Dad’s side')] });
+  const token = tokenOf(created.link);
+  assert.equal((await get(`/api/invites/${token}`)).memberName, null);
+  await post('/api/join', undefined, { token }, 400);
+  pete = { ...(await post('/api/join', undefined, { token, name: '  Grandad Pete  ', deviceName: 'Pixel 8' })), memberId: created.memberId };
+  const detail = await get(`/api/albums/${album.id}`, pete.secret);
+  assert.deepEqual([detail.me.name, detail.me.role, detail.me.canUpload, detail.me.canComment], ['Grandad Pete', 'member', false, true]);
+});
+await step('a parent sees every member and the state of each invite', async () => {
+  const pending = await invite({ name: 'Aunt Priya' });
+  const { members } = await get(`/api/albums/${album.id}/members`, owner.secret);
+  const byName = Object.fromEntries(members.map((member) => [member.name, member]));
+  assert.deepEqual([byName['Grandma June'].joined, byName['Grandma June'].deviceName], [true, 'iPhone']);
+  assert.equal(byName['Aunt Priya'].joined, false);
+  assert.equal(byName.Robin.isMe, true);
+  await expectJson(await api(`/api/albums/${album.id}/members/${pending.memberId}`, { method: 'DELETE', secret: owner.secret }), 200);
+  await get(`/api/invites/${tokenOf(pending.link)}`, undefined, 404);
+});
+
+// ---------- Who sees whom ----------
+await step('members see only the people they share a group with, plus the parents', async () => {
+  const alex = await joinAs({ name: 'Alex' });
+  const sam = await joinAs({ name: 'Cousin Sam', groupIds: [groupId('Whole family'), groupId('Mum’s side')] });
+  const names = async (secret) => (await get(`/api/albums/${album.id}/members`, secret)).members.map((member) => member.name).sort();
+  assert.deepEqual(await names(june.secret), ['Cousin Sam', 'Grandma June', 'Robin']);
+  assert.deepEqual(await names(pete.secret), ['Grandad Pete', 'Robin']);
+  assert.deepEqual(await names(alex.secret), ['Alex', 'Cousin Sam', 'Robin']);
+  assert.equal((await names(owner.secret)).length, 5);
+
+  // June is not in the whole-family group, so nothing she is sent may mention it.
+  const seenByJune = await get(`/api/albums/${album.id}/members`, june.secret);
+  assert.deepEqual(seenByJune.members.find((member) => member.id === sam.memberId).groupIds, [groupId('Mum’s side')]);
+  assert.equal(seenByJune.members[0].deviceName, undefined);
+  assert.deepEqual((await get(`/api/albums/${album.id}`, june.secret)).groups.map((group) => group.name), ['Mum’s side']);
+});
+await step('only parents can invite, and an album is invisible from outside', async () => {
+  await post(`/api/albums/${album.id}/invites`, june.secret, { name: 'X' }, 403);
+  const other = await post('/api/albums', owner.secret, { name: 'Second album', myName: 'Robin' });
+  await get(`/api/albums/${other.id}`, june.secret, 404);
+  await get(`/api/albums/${other.id}/members`, june.secret, 404);
+  await post(`/api/albums/${album.id}/invites`, owner.secret, { name: 'X', groupIds: [other.groups[0].id] }, 400);
+});
+
+// ---------- Getting back in, and being removed ----------
+await step('a parent can send a member a new link that signs the same person back in', async () => {
+  const { link } = await post(`/api/albums/${album.id}/members/${june.memberId}/link`, owner.secret);
+  assert.equal((await get(`/api/invites/${tokenOf(link)}`)).returning, true);
+  const again = await post('/api/join', undefined, { token: tokenOf(link), deviceName: 'New iPhone' });
+  assert.equal(again.accountId, june.accountId);
+  assert.notEqual(again.secret, june.secret);
+  assert.equal((await get(`/api/albums/${album.id}`, again.secret)).me.name, 'Grandma June');
+});
+await step('one parent cannot mint a sign-in link for another', async () => {
+  const coParent = await joinAs({ name: 'Sam', role: 'admin' });
+  assert.equal((await get(`/api/albums/${album.id}`, coParent.secret)).me.role, 'admin');
+  await post(`/api/albums/${album.id}/members/${coParent.memberId}/link`, owner.secret, undefined, 403);
+  await expectJson(await api(`/api/albums/${album.id}/members/${coParent.memberId}`, { method: 'DELETE', secret: owner.secret }), 403);
+});
+await step('removing a member signs their devices out', async () => {
+  await expectJson(await api(`/api/albums/${album.id}/members/${pete.memberId}`, { method: 'DELETE', secret: owner.secret }), 200);
+  await get('/api/me', pete.secret, 401);
+});
+await step('signing out ends that device and leaves the others signed in', async () => {
+  const { link } = await expectJson(await api('/api/admin/owner-link', { method: 'POST', headers: { 'x-admin-token': ADMIN_TOKEN } }), 201);
+  const second = await post('/api/join', undefined, { token: tokenOf(link), deviceName: 'Old phone' });
+  assert.equal(second.accountId, owner.accountId);
+  await post('/api/signout', second.secret, undefined, 200);
+  await get('/api/me', second.secret, 401);
+  await get('/api/me', owner.secret);
+});
+
+// ---------- Resumable upload ----------
+const secret = june.secret;
+const file = randomBytes(20 * MIB + 12345); // three parts at 8 MiB: 8 + 8 + remainder
+let upload;
+const partBytes = (n) => file.subarray((n - 1) * upload.partSize, Math.min(n * upload.partSize, file.length));
+const partUrl = (n) => `${SERVER}/api/uploads/${upload.id}/parts/${n}`;
+const putPart = (url, bytes) => api(url, { method: 'PUT', secret, body: bytes, raw: true });
+
+await step('an upload is split into fixed-size parts, and the server says where to send each', async () => {
+  upload = await post('/api/uploads', secret, { size: file.length, contentType: 'video/mp4' });
+  assert.equal(upload.partSize, 8 * MIB);
+  assert.equal(upload.partCount, 3);
+  assert.deepEqual(upload.targets.map((target) => [target.part, target.auth]), [[1, true], [2, true], [3, true]]);
+  assert.ok(upload.targets[0].url.endsWith(`/api/uploads/${upload.id}/parts/1`));
+});
+await step('a part of the wrong size is refused', async () => {
+  await expectJson(await putPart(partUrl(1), file.subarray(0, 1000)), 400);
+});
+await step('completing early is refused', async () => {
+  await expectJson(await putPart(upload.targets[0].url, partBytes(1)), 200);
+  await post(`/api/uploads/${upload.id}/complete`, secret, undefined, 409);
+});
+await step('after an interruption the server reports which parts it holds and which it still wants', async () => {
+  const status = await get(`/api/uploads/${upload.id}`, secret);
+  assert.deepEqual(status.uploadedParts, [1]);
+  assert.deepEqual(status.targets.map((target) => target.part), [2, 3]);
+  assert.equal(status.completed, false);
+});
+await step('the remaining parts can be sent in any order, and re-sent', async () => {
+  await expectJson(await putPart(partUrl(3), partBytes(3)), 200);
+  await expectJson(await putPart(partUrl(2), partBytes(2)), 200);
+  await expectJson(await putPart(partUrl(2), partBytes(2)), 200);
+  const done = await post(`/api/uploads/${upload.id}/complete`, secret, undefined, 200);
+  assert.equal(done.size, file.length);
+});
+await step('the stored file is byte-for-byte what was sent', async () => {
+  const res = await api(`/api/media/${upload.id}`, { secret });
+  assert.equal(res.status, 200);
+  const stored = Buffer.from(await res.arrayBuffer());
+  assert.equal(sha256(stored).toString('hex'), sha256(file).toString('hex'));
+});
+await step('byte ranges work, for video seeking', async () => {
+  const res = await api(`/api/media/${upload.id}`, { secret, headers: { range: 'bytes=1000-1999' } });
+  assert.equal(res.status, 206);
+  assert.equal(res.headers.get('content-range'), `bytes 1000-1999/${file.length}`);
+  assert.ok(Buffer.from(await res.arrayBuffer()).equals(file.subarray(1000, 2000)));
+  const tail = await api(`/api/media/${upload.id}`, { secret, headers: { range: 'bytes=-500' } });
+  assert.ok(Buffer.from(await tail.arrayBuffer()).equals(file.subarray(file.length - 500)));
+});
+await step('a file can only be fetched by whoever uploaded it, until albums hold photos', async () => {
+  await get(`/api/media/${upload.id}`, undefined, 401);
+  await get(`/api/media/${upload.id}`, owner.secret, 404);
+});
+
+// ---------- Passkeys, with a software authenticator standing in for the phone ----------
+const rpId = info.linkHost.split(':')[0];
+const origin = `https://${rpId}`;
+const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+const jwk = publicKey.export({ format: 'jwk' });
+const credentialId = randomBytes(16);
+const rpIdHash = sha256(rpId);
+
+// The app derives the challenge from the address of the server it is connected to.
+const challengeFor = (serverOrigin, nonce) => b64url(sha256(`${serverOrigin}\n${nonce}`));
+const clientData = (type, challenge) => Buffer.from(JSON.stringify({ type, challenge, origin, crossOrigin: false }));
+const cborBytes = (buf) => Buffer.concat([buf.length < 24 ? Buffer.from([0x40 + buf.length]) : buf.length < 256 ? Buffer.from([0x58, buf.length]) : Buffer.from([0x59, buf.length >> 8, buf.length & 0xff]), buf]);
+
+function registrationResponse(challenge) {
+  const coseKey = Buffer.concat([
+    Buffer.from([0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21]),
+    cborBytes(Buffer.from(jwk.x, 'base64url')),
+    Buffer.from([0x22]),
+    cborBytes(Buffer.from(jwk.y, 'base64url')),
+  ]);
+  const authData = Buffer.concat([
+    rpIdHash,
+    Buffer.from([0x45]), // user present, user verified, credential data attached
+    Buffer.from([0, 0, 0, 0]),
+    Buffer.alloc(16), // aaguid
+    Buffer.from([0, credentialId.length]),
+    credentialId,
+    coseKey,
+  ]);
+  const attestationObject = Buffer.concat([
+    Buffer.from([0xa3, 0x63]), Buffer.from('fmt'), Buffer.from([0x64]), Buffer.from('none'),
+    Buffer.from([0x67]), Buffer.from('attStmt'), Buffer.from([0xa0]),
+    Buffer.from([0x68]), Buffer.from('authData'), cborBytes(authData),
+  ]);
+  return {
+    id: b64url(credentialId),
+    rawId: b64url(credentialId),
+    type: 'public-key',
+    clientExtensionResults: {},
+    response: { clientDataJSON: b64url(clientData('webauthn.create', challenge)), attestationObject: b64url(attestationObject), transports: ['internal'] },
+  };
+}
+
+let signCount = 0;
+function assertionResponse(challenge) {
+  const counter = Buffer.alloc(4);
+  counter.writeUInt32BE(++signCount);
+  const authData = Buffer.concat([rpIdHash, Buffer.from([0x05]), counter]);
+  const clientDataJSON = clientData('webauthn.get', challenge);
+  const signature = createSign('SHA256').update(Buffer.concat([authData, sha256(clientDataJSON)])).sign(privateKey);
+  return {
+    id: b64url(credentialId),
+    rawId: b64url(credentialId),
+    type: 'public-key',
+    clientExtensionResults: {},
+    response: { clientDataJSON: b64url(clientDataJSON), authenticatorData: b64url(authData), signature: b64url(signature), userHandle: b64url(owner.accountId) },
+  };
+}
+const loginOptions = () => post('/api/passkeys/login/options', undefined, undefined, 200);
+
+await step('a passkey is registered under the link host, not the server address', async () => {
+  const options = await post('/api/passkeys/register/options', owner.secret, undefined, 200);
+  assert.equal(options.publicKey.rp.id, rpId);
+  assert.equal(options.publicKey.challenge, undefined, 'the server must not hand out a ready-made challenge');
+  assert.match(options.publicKey.user.name, /^Robin \(/);
+  const response = registrationResponse(challengeFor(SERVER, options.nonce));
+  const saved = await post('/api/passkeys/register/verify', owner.secret, { challengeId: options.challengeId, response });
+  assert.equal(saved.credentialId, b64url(credentialId));
+  assert.equal((await get('/api/me', owner.secret)).account.hasPasskey, true);
+});
+await step('sign-in names this server\'s own passkeys, so the phone offers no others', async () => {
+  const options = await loginOptions();
+  assert.ok(options.publicKey.allowCredentials.some((entry) => entry.id === b64url(credentialId) && entry.type === 'public-key'));
+});
+await step('the passkey signs in on a new device and yields a fresh device secret', async () => {
+  const options = await loginOptions();
+  const response = assertionResponse(challengeFor(SERVER, options.nonce));
+  const session = await post('/api/passkeys/login/verify', undefined, { challengeId: options.challengeId, response, deviceName: 'New phone' });
+  assert.equal(session.accountId, owner.accountId);
+  assert.notEqual(session.secret, owner.secret);
+  await get('/api/me', session.secret);
+});
+await step('a signature made for a different server is rejected', async () => {
+  // What a dishonest server could obtain: the user signing this server's nonce while connected elsewhere.
+  const options = await loginOptions();
+  const response = assertionResponse(challengeFor('https://evil.example', options.nonce));
+  await post('/api/passkeys/login/verify', undefined, { challengeId: options.challengeId, response }, 401);
+});
+await step('a challenge cannot be replayed', async () => {
+  const options = await loginOptions();
+  const response = assertionResponse(challengeFor(SERVER, options.nonce));
+  await post('/api/passkeys/login/verify', undefined, { challengeId: options.challengeId, response });
+  await post('/api/passkeys/login/verify', undefined, { challengeId: options.challengeId, response }, 400);
+});
+await step('an unknown passkey is told it belongs elsewhere', async () => {
+  const options = await loginOptions();
+  const response = { ...assertionResponse(challengeFor(SERVER, options.nonce)), id: b64url(randomBytes(16)) };
+  await post('/api/passkeys/login/verify', undefined, { challengeId: options.challengeId, response }, 404);
+});
+
+console.log(`\n${passed} checks passed.`);

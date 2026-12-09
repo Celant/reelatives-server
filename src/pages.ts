@@ -1,0 +1,229 @@
+import type { Hono } from 'hono';
+import qrcode from 'qrcode-generator';
+
+import { mintOwnerLink, ownerExists } from './auth';
+import type { Platform } from './platform';
+import { type AppEnv, inviteLink } from './util';
+
+export const API_LEVEL = 1;
+export const SERVER_VERSION = '0.1.0';
+
+const PAGE_HEADERS = { 'content-type': 'text/html; charset=utf-8', 'referrer-policy': 'no-referrer', 'x-robots-tag': 'noindex' };
+
+const escapeHtml = (text: string) => text.replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
+
+function page(title: string, body: string): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>${escapeHtml(title)}</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f6f5f1; --card: #ffffff; --ink: #1d1c1a; --muted: #6a675f; --accent: #2f6f5e; --line: #e2dfd6; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #161614; --card: #21201d; --ink: #f1efe9; --muted: #a8a49a; --accent: #7cc5ae; --line: #33312c; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 16px; background: var(--bg); color: var(--ink); font: 17px/1.5 system-ui, -apple-system, sans-serif; }
+  main { width: 100%; max-width: 420px; background: var(--card); border: 1px solid var(--line); border-radius: 20px; padding: 28px 24px; }
+  h1 { margin: 0 0 8px; font-size: 24px; line-height: 1.25; }
+  p { margin: 0 0 16px; color: var(--muted); }
+  p:last-child { margin-bottom: 0; }
+  a.button { display: block; text-align: center; padding: 14px 16px; border-radius: 12px; font-weight: 600; text-decoration: none; margin-top: 12px; }
+  a.primary { background: var(--accent); color: var(--card); }
+  a.secondary { border: 1px solid var(--line); color: var(--ink); }
+  .qr { display: block; width: 220px; max-width: 100%; margin: 8px auto 16px; background: #fff; border-radius: 12px; padding: 8px; }
+  .qr svg { display: block; width: 100%; height: auto; }
+  [hidden] { display: none; }
+</style>
+</head>
+<body>
+<main>
+${body}
+</main>
+</body>
+</html>
+`;
+}
+
+/**
+ * The invite link page. It is one static document for every invite on every server: the server
+ * address and invite token live after the # in the URL, which the browser never sends here.
+ * The page asks the album's own server who the invite is from.
+ *
+ * It also remembers the invite in this browser. Someone who has to install the app first can then
+ * collect it from inside the app (see the pick-up page), without finding the message again.
+ */
+function joinPage(p: Platform): string {
+  const settings = JSON.stringify({ appStore: p.config.appStoreUrl, playStore: p.config.playStoreUrl });
+  return page(
+    'Reelatives invite',
+    `  <h1 id="title">Opening your invite…</h1>
+  <p id="detail"></p>
+  <a class="button primary" id="store" href="#" hidden>Get the app</a>
+  <a class="button secondary" id="open" href="#" hidden>Open in Reelatives</a>
+<script>
+(function () {
+  var settings = ${settings};
+  var title = document.getElementById('title');
+  var detail = document.getElementById('detail');
+  var open = document.getElementById('open');
+  var store = document.getElementById('store');
+  var fragment = location.hash.slice(1);
+  var cut = fragment.lastIndexOf('/');
+  if (cut < 1 || cut === fragment.length - 1) {
+    title.textContent = 'This invite link is incomplete';
+    detail.textContent = 'Ask the person who invited you to send it again.';
+    return;
+  }
+  var address = fragment.slice(0, cut);
+  var token = fragment.slice(cut + 1);
+  var server = /^https?:\\/\\//.test(address) ? address : 'https://' + address;
+
+  try { localStorage.setItem('reelatives.invite', JSON.stringify({ fragment: fragment, at: Date.now() })); } catch (e) {}
+  // Also as a cookie: the app's sign-in sheet shares the browser's cookies but not always its storage.
+  document.cookie = 'reelatives_invite=' + encodeURIComponent(fragment) + '; Max-Age=604800; Path=/pickup; Secure; SameSite=Lax';
+
+  var agent = navigator.userAgent;
+  var android = /Android/.test(agent);
+  var phone = android || /iPhone|iPad|iPod/.test(agent);
+  // On Android the store passes this on to the app when it first opens, so the invite survives the install.
+  var storeUrl = android
+    ? settings.playStore && settings.playStore + (settings.playStore.indexOf('?') < 0 ? '?' : '&') + 'referrer=' + encodeURIComponent('invite=' + encodeURIComponent(fragment))
+    : settings.appStore;
+
+  title.textContent = 'You have been invited to a family album';
+  if (phone) {
+    detail.textContent = 'The album opens in the Reelatives app.';
+    open.href = 'reelatives://join#' + fragment;
+    open.hidden = false;
+    if (storeUrl) { store.href = storeUrl; store.hidden = false; } else { open.className = 'button primary'; }
+  } else {
+    detail.textContent = 'Open this link on your phone to join.';
+  }
+
+  fetch(server + '/api/invites/' + encodeURIComponent(token))
+    .then(function (res) { return res.json().then(function (body) { return { ok: res.ok, body: body }; }); })
+    .then(function (result) {
+      if (!result.ok) {
+        title.textContent = 'This invite can no longer be used';
+        detail.textContent = result.body.error || 'Ask for a new one.';
+        open.hidden = store.hidden = true;
+        try { localStorage.removeItem('reelatives.invite'); } catch (e) {}
+        document.cookie = 'reelatives_invite=; Max-Age=0; Path=/pickup; Secure; SameSite=Lax';
+      } else if (result.body.kind === 'owner') {
+        title.textContent = 'Finish setting up your server';
+      } else if (result.body.invitedBy && result.body.albumName) {
+        title.textContent = result.body.invitedBy + ' invited you to the ' + result.body.albumName + ' album';
+      }
+    })
+    .catch(function () { /* The album's server could not be reached from here; the app will try again. */ });
+})();
+</script>`,
+  );
+}
+
+/**
+ * Opened by the app, inside the system's sign-in browser sheet, which shares this browser's
+ * storage. Hands the remembered invite to the app through its own link scheme and forgets it.
+ * An empty hand-over tells the app there was nothing to collect.
+ */
+const PICKUP_PAGE = page(
+  'Reelatives',
+  `  <h1>Looking for your invite…</h1>
+  <p>You can close this page.</p>
+<script>
+(function () {
+  var fragment = '';
+  try {
+    var saved = JSON.parse(localStorage.getItem('reelatives.invite') || 'null');
+    if (saved && saved.fragment && Date.now() - saved.at < 7 * 24 * 60 * 60 * 1000) fragment = saved.fragment;
+    localStorage.removeItem('reelatives.invite');
+  } catch (e) {}
+  if (!fragment) {
+    var cookie = /(?:^|; )reelatives_invite=([^;]*)/.exec(document.cookie);
+    if (cookie) fragment = decodeURIComponent(cookie[1]);
+  }
+  document.cookie = 'reelatives_invite=; Max-Age=0; Path=/pickup; Secure; SameSite=Lax';
+  location.replace('reelatives://join#' + fragment);
+})();
+</script>`,
+);
+
+function qrSvg(text: string): string {
+  const code = qrcode(0, 'M');
+  code.addData(text);
+  code.make();
+  return code.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
+}
+
+export function pageRoutes(app: Hono<AppEnv>, p: Platform) {
+  /** What the app reads to learn what it is talking to, before anyone signs in. */
+  app.get('/.well-known/reelatives', (c) => {
+    c.header('access-control-allow-origin', '*');
+    c.header('cache-control', 'public, max-age=60');
+    return c.json({
+      product: 'reelatives',
+      name: p.config.serverName,
+      version: SERVER_VERSION,
+      apiLevel: API_LEVEL,
+      linkHost: p.config.linkHost,
+      openSignup: p.config.openSignup,
+    });
+  });
+
+  /** Tells iOS which app may open links on this host and use passkeys for it. */
+  app.get('/.well-known/apple-app-site-association', (c) => {
+    c.header('cache-control', 'public, max-age=300');
+    return c.json({
+      applinks: { details: [{ appIDs: [p.config.appleAppId], components: [{ '/': '/join', comment: 'Invite links' }] }] },
+      webcredentials: { apps: [p.config.appleAppId] },
+    });
+  });
+
+  /** The Android equivalent. Empty until a signing certificate fingerprint is configured. */
+  app.get('/.well-known/assetlinks.json', (c) => {
+    c.header('cache-control', 'public, max-age=300');
+    const fingerprints = p.config.androidCertSha256;
+    return c.json(
+      fingerprints.length
+        ? [
+            {
+              relation: ['delegate_permission/common.handle_all_urls', 'delegate_permission/common.get_login_creds'],
+              target: { namespace: 'android_app', package_name: p.config.androidPackage, sha256_cert_fingerprints: fingerprints },
+            },
+          ]
+        : [],
+    );
+  });
+
+  app.get('/join', (c) => c.body(joinPage(p), 200, { ...PAGE_HEADERS, 'cache-control': 'public, max-age=300' }));
+  app.get('/pickup', (c) => c.body(PICKUP_PAGE, 200, { ...PAGE_HEADERS, 'cache-control': 'no-store' }));
+
+  /**
+   * The server's front page. Until someone has claimed the server it shows the link that makes
+   * them its owner: whoever opens the address first sets it up, as with most self-hosted software.
+   * Each visit replaces the previous unused link.
+   */
+  app.get('/', async (c) => {
+    const name = escapeHtml(p.config.serverName);
+    if (await ownerExists(p)) {
+      return c.body(page(p.config.serverName, `  <h1>${name}</h1>\n  <p>This is a Reelatives server. Open the Reelatives app to see your album.</p>`), 200, {
+        ...PAGE_HEADERS,
+        'cache-control': 'no-store',
+      });
+    }
+    const link = inviteLink(p, c, await mintOwnerLink(p));
+    return c.body(
+      page(
+        `${p.config.serverName}: set up`,
+        `  <h1>Your server is ready</h1>
+  <p>Scan this with the Reelatives app, or with your phone's camera, to become its owner.</p>
+  <div class="qr">${qrSvg(link)}</div>
+  <a class="button primary" href="${escapeHtml(link)}">Open in Reelatives</a>`,
+      ),
+      200,
+      { ...PAGE_HEADERS, 'cache-control': 'no-store' },
+    );
+  });
+}

@@ -1,0 +1,6 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "types": ["node"], "lib": ["ES2022", "DOM"] },
+  "include": ["src/**/*.ts"],
+  "exclude": ["src/cloudflare.ts", "src/adapters/d1.ts", "src/adapters/r2.ts"]
+}

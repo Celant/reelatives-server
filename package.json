@@ -1,0 +1,32 @@
+{
+  "name": "reelatives-server",
+  "version": "0.1.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "db:local": "wrangler d1 migrations apply DB --local",
+    "deploy": "wrangler deploy && wrangler d1 migrations apply DB --remote",
+    "build:node": "esbuild src/node.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/server.mjs --banner:js=\"import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);\"",
+    "start:node": "npm run build:node && node dist/server.mjs",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.node.json",
+    "test": "node test/e2e.test.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261203.1",
+    "@types/node": "^22.20.7",
+    "esbuild": "^0.28.2",
+    "typescript": "~6.0.3",
+    "wrangler": "^4.171.0"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.11",
+    "@simplewebauthn/server": "^14.1.0",
+    "hono": "^5.0.0",
+    "qrcode-generator": "^2.0.4"
+  },
+  "engines": {
+    "node": ">=22.13"
+  }
+}

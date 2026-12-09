@@ -1,0 +1,118 @@
+# Reelatives server
+
+The server behind the Reelatives family album app. It holds accounts, albums, members, groups and the uploaded files, and decides who may see what. It never processes photos or video: the phone does that before uploading.
+
+The same code runs two ways:
+
+- as a **Cloudflare Worker**, with D1 for the database and R2 for files;
+- as an ordinary **Node process**, usually in Docker, with a SQLite file and a folder on disk.
+
+The app is closed source; this server is open so that anyone can read what it does with a family's photos, or run their own. It is licensed under the GNU AGPL, version 3 (see `LICENSE`).
+
+## What it does so far
+
+| Area | State |
+| --- | --- |
+| Discovery (`/.well-known/reelatives`), version and API level | Done |
+| First-run page that makes the first visitor the owner | Done |
+| Sign-in with a device secret; passkeys for people who run albums | Done |
+| Albums, children, house rules | Done |
+| Invites: named or unnamed, single-use, a week long; new sign-in links | Done |
+| Groups, and the rule that members only see people they share a group with | Done for the member list |
+| Resumable uploads and ranged downloads | Done, but not yet attached to albums |
+| Photos, timeline, comments, reactions, push | Not started |
+
+## Run it on Cloudflare
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Celant/reelatives-server)
+
+Or from a clone:
+
+```bash
+npm install
+npm run deploy                        # first run creates the database and bucket, then the tables
+npx wrangler secret put ADMIN_TOKEN   # optional: see "If you are locked out"
+```
+
+The server is then at `https://reelatives.<your-subdomain>.workers.dev`. A brand-new `workers.dev` subdomain takes a few minutes before HTTPS works. R2 has to be switched on once in the Cloudflare dashboard before the first deploy.
+
+## Run it with Docker
+
+```bash
+docker build -t reelatives-server .
+docker run -d --name reelatives -p 8787:8787 -v reelatives-data:/data \
+  -e PUBLIC_URL=https://photos.example.com reelatives-server
+```
+
+Everything it stores is in `/data`: `reelatives.db` and a `media` folder. Back up that volume.
+
+Phones have to reach the server over HTTPS at the address in `PUBLIC_URL`. Putting it behind a reverse proxy or a tunnel that provides the certificate is up to you.
+
+Without Docker: `npm install && npm run start:node`, with the same environment variables. It needs Node 22.13 or newer, because it uses the SQLite built into Node.
+
+## Set it up
+
+Open the server's address in a browser. Until the server has an owner, the page shows a QR code and a link. Scanning the code with the Reelatives app makes you the owner, and the app carries on to creating your album.
+
+Whoever opens that page first becomes the owner, as with most self-hosted software, so do it straight after deploying.
+
+### If you are locked out
+
+Set `ADMIN_TOKEN` to a long random value, then ask for a new owner link:
+
+```bash
+curl -X POST https://<host>/api/admin/owner-link -H 'x-admin-token: <token>'
+```
+
+The link signs you back in as the existing owner. It works once and lasts a day.
+
+## Settings
+
+Environment variables for Node and Docker; `vars` in `wrangler.jsonc` on Cloudflare. All are optional.
+
+| Name | Default | Meaning |
+| --- | --- | --- |
+| `SERVER_NAME` | `Reelatives` | Shown in invites and in the name of each passkey, so someone with passkeys for two servers can tell them apart. |
+| `PUBLIC_URL` | taken from each request | The server's address as phones reach it. Set it when the server is behind a proxy. Invite links and passkeys depend on it being right. |
+| `OPEN_SIGNUP` | `false` | `true` lets anyone create an account and an album. Leave off for a family's own server. |
+| `ADMIN_TOKEN` | none | Enables the owner-link command above. On Cloudflare, set it as a secret. |
+| `LINK_HOST` | the published app's link host | Host of the invite link page and the passkey domain. It has to match the host built into the app, so leave it alone unless you build the app yourself. |
+| `APPLE_APP_ID`, `ANDROID_PACKAGE`, `ANDROID_CERT_SHA256`, `PASSKEY_EXTRA_ORIGINS` | the published app's values | Identity of the app, served in the files iOS and Android read to open invite links in the app. Only the link host's own server needs them. Never put the Android debug key's fingerprint here, because that key is public. |
+| `APP_STORE_URL`, `PLAY_STORE_URL` | none | Store pages the invite link page sends people to. Only the link host's own server needs them. |
+| `DATA_DIR`, `PORT` | `./data`, `8787` | Node and Docker only. |
+
+## How it is put together
+
+`src/platform.ts` defines the three things the server needs from wherever it runs: a database, file storage and its settings. The routes only use those interfaces.
+
+| File | What it is |
+| --- | --- |
+| `src/app.ts` | Builds the request handler from a platform. Public routes first, then the sign-in check, then the rest. |
+| `src/cloudflare.ts`, `src/adapters/d1.ts`, `src/adapters/r2.ts` | The Worker entry and its adapters. |
+| `src/node.ts`, `src/adapters/sqlite.ts`, `src/adapters/disk.ts` | The Node entry and its adapters. |
+| `src/auth.ts` | Device secrets, invites, joining. |
+| `src/albums.ts` | Albums, children, groups, members, and who may see whom. |
+| `src/passkeys.ts` | Passkeys on a domain shared by every server. The comment at the top explains the design. |
+| `src/uploads.ts` | Uploads in parts, and downloads. |
+| `src/pages.ts` | Discovery, the first-run page, the invite link page and the app-link files. |
+| `migrations/` | The schema. Wrangler applies it on Cloudflare; the Node entry applies it on start. |
+
+To run the server somewhere else, implement `Db` and `Storage` and write an entry file like `src/node.ts`.
+
+Uploads go through the server in 8 MB parts. The app does not assume that: it sends each part to the address the server gives it, so a storage adapter that accepts uploads directly could hand out signed addresses instead without an app update.
+
+## Develop
+
+```bash
+npm install
+echo 'ADMIN_TOKEN=dev-admin-token' > .dev.vars
+npm run db:local     # creates the local D1 database
+npm run dev          # the Worker, at http://localhost:8787
+npm test             # in another terminal: 32 end-to-end checks
+```
+
+`npm test` drives a running server through the whole flow: owner set-up, an album with children and groups, named and unnamed invites, who can see whom, an interrupted upload, and a software passkey. Point it at any server with `node test/e2e.test.mjs <url> <admin-token>`. It passes against the Worker, the Node process and the Docker image.
+
+`npm run typecheck` checks the shared code twice, once against each runtime's types.
+
+To read CPU time per request on Cloudflare, run `npx wrangler tail reelatives --format json` while making requests and look at `cpuTime`. The Workers Free limit is 10 ms. Measured on the earlier prototype: most routes 1 to 3 ms, verifying a passkey about 6 ms, an 8 MB upload part 1 to 2 ms.

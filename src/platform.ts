@@ -1,0 +1,93 @@
+/*
+ * Everything the server needs from wherever it runs. The routes only ever see these interfaces,
+ * so the same code is a Cloudflare Worker (D1 and R2) or a Node process (a SQLite file and a
+ * folder on disk). To run it somewhere new, implement these and write an entry file.
+ */
+
+export type Param = string | number | null;
+
+export interface Statement {
+  sql: string;
+  params: Param[];
+}
+
+export const statement = (sql: string, ...params: Param[]): Statement => ({ sql, params });
+
+/** A SQLite database. Both D1 and a local file speak the same SQL. */
+export interface Db {
+  first<T>(sql: string, ...params: Param[]): Promise<T | null>;
+  all<T>(sql: string, ...params: Param[]): Promise<T[]>;
+  /** Resolves to the number of rows changed. */
+  run(sql: string, ...params: Param[]): Promise<number>;
+  /** Runs every statement or none of them. */
+  batch(statements: Statement[]): Promise<void>;
+}
+
+export interface StoredPart {
+  partNumber: number;
+  etag: string;
+}
+
+/** Where media files live. Files arrive in parts, so a large video never has to fit in one request. */
+export interface Storage {
+  /** Resolves to an upload ID to pass to the other multipart calls. */
+  createMultipart(key: string, contentType: string): Promise<string>;
+  /** Stores one part without buffering it. Resolves to an etag to hand back when completing. */
+  putPart(key: string, uploadId: string, partNumber: number, body: ReadableStream<Uint8Array>, size: number): Promise<string>;
+  /** Assembles the parts into the finished file. Resolves to its size in bytes. */
+  completeMultipart(key: string, uploadId: string, parts: StoredPart[]): Promise<number>;
+  abortMultipart(key: string, uploadId: string): Promise<void>;
+  read(key: string, range?: { offset: number; length: number }): Promise<ReadableStream<Uint8Array> | null>;
+  remove(key: string): Promise<void>;
+}
+
+export interface Config {
+  serverName: string;
+  /** Host of the invite link page, and the passkey domain. Fixed inside the published app. */
+  linkHost: string;
+  /** This server's address as phones reach it. Needed behind a reverse proxy; otherwise taken from the request. */
+  publicUrl: string | null;
+  /** Whether anyone may create an account and an album. Off for a family's own server. */
+  openSignup: boolean;
+  appleAppId: string;
+  androidPackage: string;
+  androidCertSha256: string[];
+  passkeyExtraOrigins: string[];
+  appStoreUrl: string;
+  playStoreUrl: string;
+  /** Lets whoever runs the server mint an owner link from the command line. */
+  adminToken: string | null;
+}
+
+export interface Platform {
+  db: Db;
+  storage: Storage;
+  config: Config;
+}
+
+/** The link host built into the published app. A self-hosted server keeps this default. */
+export const DEFAULT_LINK_HOST = 'reelatives.reelatives-server.workers.dev';
+
+const list = (value: string | undefined) =>
+  (value ?? '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+
+/** Reads settings from environment variables (Node) or Worker vars (Cloudflare). All are optional. */
+export function readConfig(vars: Record<string, unknown>): Config {
+  const text = (name: string) => (typeof vars[name] === 'string' ? (vars[name] as string).trim() : '');
+  return {
+    serverName: text('SERVER_NAME') || 'Reelatives',
+    linkHost: text('LINK_HOST') || DEFAULT_LINK_HOST,
+    publicUrl: text('PUBLIC_URL').replace(/\/+$/, '') || null,
+    openSignup: text('OPEN_SIGNUP') === 'true',
+    appleAppId: text('APPLE_APP_ID') || 'AA6U7S22VW.io.outpostgroup.reelatives',
+    androidPackage: text('ANDROID_PACKAGE') || 'io.outpostgroup.reelatives',
+    androidCertSha256: list(text('ANDROID_CERT_SHA256')),
+    passkeyExtraOrigins: list(text('PASSKEY_EXTRA_ORIGINS')),
+    appStoreUrl: text('APP_STORE_URL'),
+    playStoreUrl: text('PLAY_STORE_URL'),
+    adminToken: text('ADMIN_TOKEN') || null,
+  };
+}

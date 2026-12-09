@@ -1,0 +1,21 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "reelatives",
+  "main": "src/cloudflare.ts",
+  "compatibility_date": "2026-11-01",
+  "observability": { "enabled": true },
+  // No resource IDs: wrangler creates the database and bucket on first deploy.
+  "d1_databases": [{ "binding": "DB", "database_name": "reelatives", "migrations_dir": "migrations" }],
+  "r2_buckets": [{ "binding": "MEDIA", "bucket_name": "reelatives-media" }],
+  // Daily housekeeping: expired links and abandoned uploads.
+  "triggers": { "crons": ["17 3 * * *"] },
+  "vars": {
+    // Shown in invites and in the name of each passkey.
+    "SERVER_NAME": "Reelatives",
+    // "true" lets anyone create an account and an album. Leave off for a family's own server.
+    "OPEN_SIGNUP": "false"
+  }
+  // Every other setting has a working default; README.md lists them.
+  // Secret, set with `wrangler secret put ADMIN_TOKEN` (or .dev.vars locally):
+  //   ADMIN_TOKEN  lets you mint an owner link from the command line if you are locked out
+}

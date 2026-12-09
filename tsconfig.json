@@ -1,0 +1,17 @@
+{
+  // Type-checks the shared code and the Cloudflare entry. The Node entry has its own config,
+  // because the two runtimes' type packages cannot be loaded together.
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2022"],
+    "types": ["@cloudflare/workers-types"],
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true
+  },
+  "include": ["src/**/*.ts"],
+  "exclude": ["src/node.ts", "src/adapters/sqlite.ts", "src/adapters/disk.ts"]
+}

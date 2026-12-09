@@ -3,6 +3,7 @@ import type { Hono } from 'hono';
 import { type MemberRow, ownGroups, requireMember } from './albums';
 import { type Platform, type Statement, statement } from './platform';
 import { notify } from './push';
+import { recentRoutes, seenByOn, seenCounts } from './recent';
 import { socialCounts, socialRoutes, visiblePerson } from './social';
 import { serveStored, type UploadRow } from './uploads';
 import { type AppEnv, cleanText, type Ctx, HttpError, newId, now, readJson } from './util';
@@ -110,6 +111,9 @@ async function present(p: Platform, viewer: MemberRow, rows: MediaRow[]) {
     viewer,
     rows.map((row) => row.id),
   );
+  // How many have seen each item is for parents, and for whoever added it.
+  const countable = rows.filter((row) => isAdmin || row.member_id === viewer.id).map((row) => row.id);
+  const seen = countable.length > 0 && rows[0] && (await seenByOn(p, rows[0].album_id)) ? await seenCounts(p, viewer, countable) : null;
   return rows.map((row) => {
     const isMine = row.member_id === viewer.id;
     return {
@@ -129,6 +133,7 @@ async function present(p: Platform, viewer: MemberRow, rows: MediaRow[]) {
       canChangeAudience: isAdmin,
       canComment: viewer.role === 'admin' || viewer.can_comment === 1,
       ...social.get(row.id)!,
+      ...(seen && (isAdmin || isMine) ? { seenBy: seen.get(row.id) ?? 0 } : {}),
       ...(isAdmin ? { audience: row.audience, groupIds: groupsOf.get(row.id) ?? [], waiting: row.waiting === 1 } : {}),
       thumb: `/api/media/${row.id}/thumb`,
       file: `/api/media/${row.id}/file`,
@@ -174,7 +179,11 @@ const wholeNumber = (value: unknown, min: number, max: number): number | null =>
   typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max ? value : null;
 
 export function mediaRoutes(app: Hono<AppEnv>, p: Platform) {
-  socialRoutes(app, p, requireMedia);
+  socialRoutes(app, p, requireMedia, async (q, member, mediaId) => {
+    const rule = visibleTo(member);
+    return (await q.db.first(`SELECT 1 FROM media m WHERE m.id = ? AND ${rule.sql}`, mediaId, ...rule.params)) !== null;
+  });
+  recentRoutes(app, p, { visibleTo, present, requireMedia });
 
   /** The timeline, newest first, a page at a time. `before` is the `next` value of the previous page. */
   app.get('/api/albums/:albumId/media', async (c) => {

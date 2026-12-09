@@ -140,7 +140,7 @@ export const forgetKeepApart = (memberId: string, albumId: string): Statement[] 
 ];
 
 async function albumDetail(p: Platform, member: MemberRow) {
-  const album = await p.db.first<{ id: string; name: string; house_rules: string }>('SELECT id, name, house_rules FROM albums WHERE id = ?', member.album_id);
+  const album = await p.db.first<{ id: string; name: string; house_rules: string; seen_by: number }>('SELECT id, name, house_rules, seen_by FROM albums WHERE id = ?', member.album_id);
   if (!album) throw new HttpError(404, 'Album not found.');
   const children = await p.db.all<{ id: string; nickname: string; birthday: string | null; due_date: string | null }>(
     'SELECT id, nickname, birthday, due_date FROM children WHERE album_id = ? ORDER BY created_at, rowid',
@@ -150,6 +150,7 @@ async function albumDetail(p: Platform, member: MemberRow) {
     id: album.id,
     name: album.name,
     houseRules: album.house_rules,
+    seenBy: album.seen_by === 1,
     children: children.map((child) => ({ id: child.id, nickname: child.nickname, birthday: child.birthday, dueDate: child.due_date })),
     // Groups and keep-apart rules are for parents. A relative is told nothing of either.
     groups: member.role === 'admin' ? await ownGroups(p, member.id) : [],
@@ -217,11 +218,16 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
 
   app.patch('/api/albums/:albumId', async (c) => {
     const admin = await requireAdmin(p, c, c.req.param('albumId'));
-    const body = await readJson<{ name?: unknown; houseRules?: unknown }>(c);
+    const body = await readJson<{ name?: unknown; houseRules?: unknown; seenBy?: unknown }>(c);
     const name = cleanText(body.name, 60);
     if (body.name !== undefined && !name) throw new HttpError(400, 'The album needs a name.');
     if (name) await p.db.run('UPDATE albums SET name = ? WHERE id = ?', name, admin.album_id);
     if (typeof body.houseRules === 'string') await p.db.run('UPDATE albums SET house_rules = ? WHERE id = ?', body.houseRules.trim().slice(0, 1000), admin.album_id);
+    if (typeof body.seenBy === 'boolean') {
+      await p.db.run('UPDATE albums SET seen_by = ? WHERE id = ?', body.seenBy ? 1 : 0, admin.album_id);
+      // Off means not recorded, so what was recorded goes too.
+      if (!body.seenBy) await p.db.run('DELETE FROM media_views WHERE media_id IN (SELECT id FROM media WHERE album_id = ?)', admin.album_id);
+    }
     return c.json(await albumDetail(p, admin));
   });
 

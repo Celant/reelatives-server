@@ -2,6 +2,7 @@ import type { Hono } from 'hono';
 
 import type { MemberRow } from './albums';
 import { type Platform, statement } from './platform';
+import { notify } from './push';
 import { type AppEnv, cleanText, type Ctx, HttpError, newId, now, readJson } from './util';
 
 const MAX_COMMENT = 1000;
@@ -11,7 +12,9 @@ export const REACTIONS = ['❤️', '😂', '😍', '😮', '😢', '👏'];
 const CHUNK = 80;
 
 type Params = (string | number)[];
-type FindMedia = (p: Platform, c: Ctx) => Promise<{ row: { id: string }; viewer: MemberRow }>;
+type FindMedia = (p: Platform, c: Ctx) => Promise<{ row: { id: string; album_id: string; member_id: string | null; kind: string }; viewer: MemberRow }>;
+/** Whether a member can see an item, by the photo rule. */
+type CanSee = (p: Platform, member: MemberRow, mediaId: string) => Promise<boolean>;
 
 interface CommentRow {
   id: string;
@@ -44,7 +47,7 @@ export function visiblePerson(viewer: MemberRow, column: string): { sql: string;
  * reply only if they can also see who it answers, so nobody reads half a conversation. Comments
  * that fail this are simply absent: no placeholder, and they are left out of every count.
  */
-function visibleComment(viewer: MemberRow): { sql: string; params: Params } {
+export function visibleComment(viewer: MemberRow): { sql: string; params: Params } {
   const author = visiblePerson(viewer, 'c.member_id');
   const parent = visiblePerson(viewer, 'pc.member_id');
   return {
@@ -90,6 +93,7 @@ export const forgetMember = (memberId: string) => [
   statement('DELETE FROM comments WHERE parent_id IN (SELECT id FROM comments WHERE member_id = ?)', memberId),
   statement('DELETE FROM comments WHERE member_id = ?', memberId),
   statement('DELETE FROM reactions WHERE member_id = ?', memberId),
+  statement('DELETE FROM media_views WHERE member_id = ?', memberId),
 ];
 
 /** Run before a photo's own row is deleted for good. */
@@ -97,9 +101,31 @@ export const forgetMedia = (mediaId: string) => [
   statement('DELETE FROM comments WHERE media_id = ? AND parent_id IS NOT NULL', mediaId),
   statement('DELETE FROM comments WHERE media_id = ?', mediaId),
   statement('DELETE FROM reactions WHERE media_id = ?', mediaId),
+  statement('DELETE FROM media_views WHERE media_id = ?', mediaId),
 ];
 
-export function socialRoutes(app: Hono<AppEnv>, p: Platform, findMedia: FindMedia) {
+export function socialRoutes(app: Hono<AppEnv>, p: Platform, findMedia: FindMedia, canSee: CanSee) {
+  /**
+   * Tells whoever a comment is for: the person it answers, or else whoever added the photo. Only
+   * if they can see both the writer and the photo, since otherwise the comment does not exist for them.
+   */
+  const tell = async (media: { id: string; album_id: string; member_id: string | null; kind: string }, writer: MemberRow, parentId: string | null) => {
+    const parent = parentId ? await p.db.first<{ member_id: string }>('SELECT member_id FROM comments WHERE id = ?', parentId) : null;
+    const toId = parent ? parent.member_id : media.member_id;
+    if (!toId || toId === writer.id) return;
+    const to = await p.db.first<MemberRow>('SELECT * FROM members WHERE id = ?', toId);
+    if (!to || !(await canSee(p, to, media.id))) return;
+    const rule = visiblePerson(to, 'w.id');
+    if (!(await p.db.first(`SELECT 1 FROM members w WHERE w.id = ? AND ${rule.sql}`, writer.id, ...rule.params))) return;
+    const album = await p.db.first<{ name: string }>('SELECT name FROM albums WHERE id = ?', media.album_id);
+    const who = writer.name ?? 'Someone';
+    await notify(p, [to.id], 'comment', {
+      title: album?.name ?? 'Reelatives',
+      body: parent ? `${who} replied to you.` : `${who} commented on your ${media.kind === 'video' ? 'video' : 'photo'}.`,
+      url: `/album/${media.album_id}/media/${media.id}`,
+    });
+  };
+
   const names = async (ids: string[]) => {
     const found = new Map<string, string | null>();
     const unique = [...new Set(ids)];
@@ -159,6 +185,7 @@ export function socialRoutes(app: Hono<AppEnv>, p: Platform, findMedia: FindMedi
 
     const row: CommentRow = { id: newId(), media_id: media.id, member_id: viewer.id, parent_id: parentId, body, created_at: now() };
     await p.db.run('INSERT INTO comments (id, media_id, member_id, parent_id, body, created_at) VALUES (?, ?, ?, ?, ?, ?)', row.id, row.media_id, row.member_id, row.parent_id, row.body, row.created_at);
+    await tell(media, viewer, parentId);
     return c.json(presentComment(viewer, row, viewer.name), 201);
   });
 

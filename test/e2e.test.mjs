@@ -779,8 +779,45 @@ await step('a relative adding something tells the parents once, and passing it o
     const toJune = sent.filter((message) => message.to === 'ExponentPushToken[june-phone]');
     assert.equal(toJune.length, 1);
     assert.doesNotMatch(toJune[0].body, /Josh|June|Pete/);
-    capture.close();
   }
 });
+
+// ---------- Recent and seen-by ----------
+await step('Recent lists new photos, comments on what you added and hearts on it, and opening it is remembered', async () => {
+  const fresh = await addMedia(owner.secret, { audience: 'everyone' });
+  await post(`/api/media/${fresh.id}/comments`, june.secret, { body: 'Lovely!' });
+  await expectJson(await api(`/api/media/${fresh.id}/reaction`, { method: 'PUT', secret: june.secret, body: { emoji: '❤️' } }), 200);
+  const mine = await get(`/api/albums/${album.id}/recent`, owner.secret);
+  const comment = mine.entries.find((entry) => entry.type === 'comment' && entry.media?.id === fresh.id);
+  assert.equal(comment.body, 'Lovely!');
+  assert.ok(mine.entries.some((entry) => entry.type === 'reaction' && entry.media?.id === fresh.id && entry.others === 0));
+  assert.ok(!mine.entries.some((entry) => entry.type === 'added' && entry.ids.includes(fresh.id)), 'your own photos are not news to you');
+  const hers = await get(`/api/albums/${album.id}/recent`, june.secret);
+  assert.ok(hers.entries.some((entry) => entry.type === 'added' && entry.ids.includes(fresh.id)));
+  assert.ok(!hers.entries.some((entry) => entry.type === 'joined'), 'only parents are told who joined');
+  assert.equal(hers.seenAt, 0);
+  await post(`/api/albums/${album.id}/recent/seen`, june.secret, undefined, 200);
+  assert.ok((await get(`/api/albums/${album.id}/recent`, june.secret)).seenAt > 0);
+  if (capture) assert.ok(sent.some((message) => message.to === 'ExponentPushToken[owner-phone]' && /commented on your photo/.test(message.body)));
+});
+await step('seen-by is recorded on opening, shown to parents and the uploader only, and switching it off forgets it', async () => {
+  const photo = await addMedia(owner.secret, { audience: 'everyone' });
+  await post(`/api/media/${photo.id}/seen`, june.secret, undefined, 200);
+  await post(`/api/media/${photo.id}/seen`, june.secret, undefined, 200);
+  await post(`/api/media/${photo.id}/seen`, owner.secret, undefined, 200);
+  const seen = await get(`/api/media/${photo.id}/seen`, owner.secret);
+  assert.deepEqual(seen.people.map((person) => person.id), [june.memberId]);
+  assert.equal((await get(`/api/media/${photo.id}`, owner.secret)).seenBy, 1);
+  assert.equal((await get(`/api/media/${photo.id}`, june.secret)).seenBy, undefined);
+  await get(`/api/media/${photo.id}/seen`, june.secret, 403);
+  await expectJson(await api(`/api/albums/${album.id}`, { method: 'PATCH', secret: june.secret, body: { seenBy: false } }), 403);
+  assert.equal((await expectJson(await api(`/api/albums/${album.id}`, { method: 'PATCH', secret: owner.secret, body: { seenBy: false } }), 200)).seenBy, false);
+  await post(`/api/media/${photo.id}/seen`, june.secret, undefined, 200);
+  assert.deepEqual((await get(`/api/media/${photo.id}/seen`, owner.secret)).people, []);
+  assert.equal((await get(`/api/media/${photo.id}`, owner.secret)).seenBy, undefined);
+  await expectJson(await api(`/api/albums/${album.id}`, { method: 'PATCH', secret: owner.secret, body: { seenBy: true } }), 200);
+  assert.deepEqual((await get(`/api/media/${photo.id}/seen`, owner.secret)).people, []);
+});
+capture?.close();
 
 console.log(`\n${passed} checks passed.`);

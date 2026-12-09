@@ -14,7 +14,7 @@ const QUIET_MS = 5 * 60 * 1000;
 const BATCH = 100;
 const TIMEOUT_MS = 4000;
 
-export type PushKind = 'new' | 'waiting';
+export type PushKind = 'new' | 'waiting' | 'comment';
 
 export function pushRoutes(app: Hono<AppEnv>, p: Platform) {
   /** Called by the app whenever it has permission to notify. The token belongs to this device's session. */

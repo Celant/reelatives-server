@@ -104,6 +104,29 @@ async function keepApartRules(p: Platform, albumId: string) {
   return [...rules.values()];
 }
 
+/** Reads and checks the two sides of a keep-apart rule. Parents are never part of one. */
+async function keepApartSides(p: Platform, admin: MemberRow, body: { a?: unknown; b?: unknown }): Promise<{ a: string[]; b: string[] }> {
+  const relatives = new Set((await p.db.all<{ id: string }>("SELECT id FROM members WHERE album_id = ? AND role = 'member'", admin.album_id)).map((row) => row.id));
+  const side = (value: unknown) => [...new Set(Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : [])];
+  const a = side(body.a);
+  const b = side(body.b);
+  if (a.length === 0 || b.length === 0) throw new HttpError(400, 'Choose at least one person on each side.');
+  if ([...a, ...b].some((id) => !relatives.has(id))) throw new HttpError(400, 'Only relatives in this album can be kept apart.');
+  if (a.some((id) => b.includes(id))) throw new HttpError(400, 'Someone cannot be on both sides.');
+  return { a, b };
+}
+
+const keepApartMembers = (ruleId: string, a: string[], b: string[]): Statement[] => [
+  ...a.map((memberId) => statement('INSERT INTO keep_apart_sides (rule_id, side, member_id) VALUES (?, 0, ?)', ruleId, memberId)),
+  ...b.map((memberId) => statement('INSERT INTO keep_apart_sides (rule_id, side, member_id) VALUES (?, 1, ?)', ruleId, memberId)),
+];
+
+/** How many things relatives have added that no parent has decided about yet. */
+async function waitingCount(p: Platform, albumId: string): Promise<number> {
+  const row = await p.db.first<{ n: number }>('SELECT COUNT(*) AS n FROM media WHERE album_id = ? AND waiting = 1 AND deleted_at IS NULL', albumId);
+  return row?.n ?? 0;
+}
+
 /** Takes someone out of every keep-apart rule, and drops any rule left with an empty side. */
 export const forgetKeepApart = (memberId: string, albumId: string): Statement[] => [
   statement('DELETE FROM keep_apart_sides WHERE member_id = ?', memberId),
@@ -130,7 +153,7 @@ async function albumDetail(p: Platform, member: MemberRow) {
     children: children.map((child) => ({ id: child.id, nickname: child.nickname, birthday: child.birthday, dueDate: child.due_date })),
     // Groups and keep-apart rules are for parents. A relative is told nothing of either.
     groups: member.role === 'admin' ? await ownGroups(p, member.id) : [],
-    ...(member.role === 'admin' ? { keepApart: await keepApartRules(p, album.id) } : {}),
+    ...(member.role === 'admin' ? { keepApart: await keepApartRules(p, album.id), waiting: await waitingCount(p, album.id) } : {}),
     me: me(member),
   };
 }
@@ -241,6 +264,34 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
     return c.json(await albumDetail(p, admin), 201);
   });
 
+  /** A parent renames or deletes a group they are in. Any other group does not exist as far as they can tell. */
+  const ownGroup = async (c: Ctx) => {
+    const admin = await requireAdmin(p, c, c.req.param('albumId') ?? '');
+    const group = (await ownGroups(p, admin.id)).find((entry) => entry.id === c.req.param('groupId'));
+    if (!group) throw new HttpError(404, 'Group not found.');
+    return { admin, group };
+  };
+
+  app.patch('/api/albums/:albumId/groups/:groupId', async (c) => {
+    const { admin, group } = await ownGroup(c);
+    const name = cleanText((await readJson<{ name?: unknown }>(c)).name, 40);
+    if (!name) throw new HttpError(400, 'The group needs a name.');
+    await p.db.run('UPDATE share_groups SET name = ? WHERE id = ?', name, group.id);
+    return c.json(await albumDetail(p, admin));
+  });
+
+  /** What was shared with this group alone falls back to parents only, so deleting never shows a photo to more people. */
+  app.delete('/api/albums/:albumId/groups/:groupId', async (c) => {
+    const { admin, group } = await ownGroup(c);
+    await p.db.batch([
+      statement('DELETE FROM media_groups WHERE group_id = ?', group.id),
+      statement("UPDATE media SET audience = 'admins' WHERE album_id = ? AND audience = 'groups' AND id NOT IN (SELECT media_id FROM media_groups)", admin.album_id),
+      statement('DELETE FROM group_members WHERE group_id = ?', group.id),
+      statement('DELETE FROM share_groups WHERE id = ?', group.id),
+    ]);
+    return c.json(await albumDetail(p, admin));
+  });
+
   /**
    * The people rule: everyone sees everyone, except the people a parent has chosen to keep them
    * apart from. Parents see everyone and are seen by everyone, because they manage the list.
@@ -337,23 +388,24 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
    */
   app.post('/api/albums/:albumId/keep-apart', async (c) => {
     const admin = await requireAdmin(p, c, c.req.param('albumId'));
-    const body = await readJson<{ a?: unknown; b?: unknown }>(c);
-    const relatives = new Set((await p.db.all<{ id: string }>("SELECT id FROM members WHERE album_id = ? AND role = 'member'", admin.album_id)).map((row) => row.id));
-    const side = (value: unknown) => [...new Set(Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : [])];
-    const a = side(body.a);
-    const b = side(body.b);
-    if (a.length === 0 || b.length === 0) throw new HttpError(400, 'Choose at least one person on each side.');
-    if ([...a, ...b].some((id) => !relatives.has(id))) throw new HttpError(400, 'Only relatives in this album can be kept apart.');
-    if (a.some((id) => b.includes(id))) throw new HttpError(400, 'Someone cannot be on both sides.');
+    const { a, b } = await keepApartSides(p, admin, await readJson(c));
     const count = await p.db.first<{ n: number }>('SELECT COUNT(*) AS n FROM keep_apart WHERE album_id = ?', admin.album_id);
     if ((count?.n ?? 0) >= MAX_RULES) throw new HttpError(400, `An album can have up to ${MAX_RULES} of these.`);
     const id = newId();
     await p.db.batch([
       statement('INSERT INTO keep_apart (id, album_id, created_at) VALUES (?, ?, ?)', id, admin.album_id, now()),
-      ...a.map((memberId) => statement('INSERT INTO keep_apart_sides (rule_id, side, member_id) VALUES (?, 0, ?)', id, memberId)),
-      ...b.map((memberId) => statement('INSERT INTO keep_apart_sides (rule_id, side, member_id) VALUES (?, 1, ?)', id, memberId)),
+      ...keepApartMembers(id, a, b),
     ]);
     return c.json(await albumDetail(p, admin), 201);
+  });
+
+  app.put('/api/albums/:albumId/keep-apart/:ruleId', async (c) => {
+    const admin = await requireAdmin(p, c, c.req.param('albumId'));
+    const ruleId = c.req.param('ruleId');
+    if (!(await p.db.first('SELECT 1 FROM keep_apart WHERE id = ? AND album_id = ?', ruleId, admin.album_id))) throw new HttpError(404, 'Not found.');
+    const { a, b } = await keepApartSides(p, admin, await readJson(c));
+    await p.db.batch([statement('DELETE FROM keep_apart_sides WHERE rule_id = ?', ruleId), ...keepApartMembers(ruleId, a, b)]);
+    return c.json(await albumDetail(p, admin));
   });
 
   app.delete('/api/albums/:albumId/keep-apart/:ruleId', async (c) => {

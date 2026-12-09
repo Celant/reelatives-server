@@ -28,6 +28,8 @@ interface MediaRow {
   audience: Audience;
   taken_at: number;
   created_at: number;
+  /** 1 while something a relative added has not yet been looked at by a parent. */
+  waiting: number;
 }
 
 /**
@@ -98,7 +100,7 @@ async function present(p: Platform, viewer: MemberRow, rows: MediaRow[]) {
       canChangeAudience: isAdmin,
       canComment: viewer.role === 'admin' || viewer.can_comment === 1,
       ...social.get(row.id)!,
-      ...(isAdmin ? { audience: row.audience, groupIds: groupsOf.get(row.id) ?? [] } : {}),
+      ...(isAdmin ? { audience: row.audience, groupIds: groupsOf.get(row.id) ?? [], waiting: row.waiting === 1 } : {}),
       thumb: `/api/media/${row.id}/thumb`,
       file: `/api/media/${row.id}/file`,
     };
@@ -157,6 +159,8 @@ export function mediaRoutes(app: Hono<AppEnv>, p: Platform) {
       cursor = 'AND (m.taken_at < ? OR (m.taken_at = ? AND m.id < ?))';
       params.push(Number(before[1]), Number(before[1]), before[2]);
     }
+    // For parents: only what relatives have added that no parent has decided about yet.
+    if (c.req.query('waiting') === '1') cursor += ' AND m.waiting = 1';
     const rows = await p.db.all<MediaRow>(`SELECT m.* FROM media m WHERE ${rule.sql} ${cursor} ORDER BY m.taken_at DESC, m.id DESC LIMIT ?`, ...params, limit + 1);
     const page = rows.slice(0, limit);
     const last = page[page.length - 1];
@@ -199,8 +203,8 @@ export function mediaRoutes(app: Hono<AppEnv>, p: Platform) {
     const id = newId();
     const statements: Statement[] = [
       statement(
-        `INSERT INTO media (id, album_id, member_id, kind, file_upload_id, thumb_upload_id, width, height, duration_ms, caption, audience, taken_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO media (id, album_id, member_id, kind, file_upload_id, thumb_upload_id, width, height, duration_ms, caption, audience, taken_at, created_at, waiting)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         id,
         member.album_id,
         member.id,
@@ -214,6 +218,7 @@ export function mediaRoutes(app: Hono<AppEnv>, p: Platform) {
         audience,
         takenAt,
         now(),
+        member.role === 'admin' ? 0 : 1,
       ),
       ...groupIds.map((groupId) => statement('INSERT INTO media_groups (media_id, group_id) VALUES (?, ?)', id, groupId)),
     ];
@@ -259,7 +264,8 @@ export function mediaRoutes(app: Hono<AppEnv>, p: Platform) {
       if (body.audience !== 'everyone' && body.audience !== 'groups' && body.audience !== 'admins') throw new HttpError(400, 'audience must be everyone, groups or admins.');
       const { audience, groupIds } = await chosenAudience(p, viewer, body);
       statements.push(
-        statement('UPDATE media SET audience = ? WHERE id = ?', audience, row.id),
+        // Choosing, even choosing to leave it with the parents, is the decision it was waiting for.
+        statement('UPDATE media SET audience = ?, waiting = 0 WHERE id = ?', audience, row.id),
         statement('DELETE FROM media_groups WHERE media_id = ?', row.id),
         ...groupIds.map((groupId) => statement('INSERT INTO media_groups (media_id, group_id) VALUES (?, ?)', row.id, groupId)),
       );

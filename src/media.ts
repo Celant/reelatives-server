@@ -2,6 +2,7 @@ import type { Hono } from 'hono';
 
 import { type MemberRow, ownGroups, requireMember } from './albums';
 import { type Platform, type Statement, statement } from './platform';
+import { socialCounts, socialRoutes } from './social';
 import { serveStored, type UploadRow } from './uploads';
 import { type AppEnv, cleanText, type Ctx, HttpError, newId, now, readJson } from './util';
 
@@ -74,13 +75,17 @@ async function present(p: Platform, viewer: MemberRow, rows: MediaRow[]) {
   // Who an item is shared with is only told to the person who chose it.
   const mine = rows.filter((row) => row.member_id === viewer.id && row.audience === 'groups').map((row) => row.id);
   const groupsOf = new Map<string, string[]>();
-  if (mine.length > 0) {
-    const links = await p.db.all<{ media_id: string; group_id: string }>(
-      `SELECT media_id, group_id FROM media_groups WHERE media_id IN (${mine.map(() => '?').join(',')})`,
-      ...mine,
-    );
+  // D1 allows 100 bound values in one query.
+  for (let start = 0; start < mine.length; start += 80) {
+    const chunk = mine.slice(start, start + 80);
+    const links = await p.db.all<{ media_id: string; group_id: string }>(`SELECT media_id, group_id FROM media_groups WHERE media_id IN (${chunk.map(() => '?').join(',')})`, ...chunk);
     for (const link of links) groupsOf.set(link.media_id, [...(groupsOf.get(link.media_id) ?? []), link.group_id]);
   }
+  const social = await socialCounts(
+    p,
+    viewer,
+    rows.map((row) => row.id),
+  );
   return rows.map((row) => {
     const isMine = row.member_id === viewer.id;
     return {
@@ -95,6 +100,8 @@ async function present(p: Platform, viewer: MemberRow, rows: MediaRow[]) {
       addedBy: row.member_id !== null && names.has(row.member_id) ? { id: row.member_id, name: names.get(row.member_id) ?? null } : null,
       mine: isMine,
       canDelete: isMine || viewer.role === 'admin',
+      canComment: viewer.role === 'admin' || viewer.can_comment === 1,
+      ...social.get(row.id)!,
       ...(isMine ? { audience: row.audience, groupIds: groupsOf.get(row.id) ?? [] } : {}),
       thumb: `/api/media/${row.id}/thumb`,
       file: `/api/media/${row.id}/file`,
@@ -127,6 +134,8 @@ const wholeNumber = (value: unknown, min: number, max: number): number | null =>
   typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max ? value : null;
 
 export function mediaRoutes(app: Hono<AppEnv>, p: Platform) {
+  socialRoutes(app, p, requireMedia);
+
   /** The timeline, newest first, a page at a time. `before` is the `next` value of the previous page. */
   app.get('/api/albums/:albumId/media', async (c) => {
     const viewer = await requireMember(p, c, c.req.param('albumId'));

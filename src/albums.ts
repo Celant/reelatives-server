@@ -2,6 +2,7 @@ import type { Hono } from 'hono';
 
 import { mintInvite } from './auth';
 import { type Platform, type Statement, statement } from './platform';
+import { forgetMember } from './social';
 import { type AppEnv, cleanText, type Ctx, HttpError, inviteLink, newId, now, readJson, sha256Hex } from './util';
 
 const MAX_CHILDREN = 20;
@@ -307,6 +308,7 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
       statement('DELETE FROM group_members WHERE member_id = ?', member.id),
       // What they added stays in the album, without their name on it.
       statement('UPDATE media SET member_id = NULL WHERE member_id = ?', member.id),
+      ...forgetMember(member.id),
       statement('DELETE FROM members WHERE id = ?', member.id),
     ];
     if (member.account_id) {

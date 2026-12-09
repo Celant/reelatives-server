@@ -380,6 +380,101 @@ await step('a video keeps its length', async () => {
   const part = await api(video.file, { secret: friend.secret, headers: { range: 'bytes=0-99' } });
   assert.deepEqual([part.status, part.headers.get('content-type'), (await part.arrayBuffer()).byteLength], [206, 'video/mp4', 100]);
 });
+// ---------- Comments and reactions, and who sees them ----------
+const activity = (as, item, status = 200) => get(`/api/media/${item.id}/activity`, as, status);
+const comment = (as, item, body, parentId, status = 201) => post(`/api/media/${item.id}/comments`, as, { body, parentId }, status);
+const react = async (as, item, emoji, status = 200) => expectJson(await api(`/api/media/${item.id}/reaction`, { method: 'PUT', secret: as, body: { emoji } }), status);
+const bodies = async (as, item) => (await activity(as, item)).comments.map((entry) => entry.body);
+const counts = async (as, item) => {
+  const entry = (await timeline(as)).items.find((found) => found.id === item.id);
+  return [entry.comments, entry.reactions, entry.myReaction];
+};
+let fromMumComment, fromDadComment, fromFriendComment;
+
+await step('a comment is read only by people who can see its writer', async () => {
+  fromMumComment = await comment(mum.secret, forAll, '  Lovely!  ');
+  assert.deepEqual([fromMumComment.body, fromMumComment.by.name, fromMumComment.mine, fromMumComment.parentId], ['Lovely!', 'Nana Mum', true, null]);
+  fromDadComment = await comment(dad.secret, forAll, 'So proud');
+  fromFriendComment = await comment(friend.secret, forAll, 'Gorgeous');
+  await comment(owner.secret, forAll, 'Thank you all');
+  assert.deepEqual(await bodies(owner.secret, forAll), ['Lovely!', 'So proud', 'Gorgeous', 'Thank you all']);
+  assert.deepEqual(await bodies(parent2.secret, forAll), ['Lovely!', 'So proud', 'Gorgeous', 'Thank you all']);
+  assert.deepEqual(await bodies(mum.secret, forAll), ['Lovely!', 'Thank you all']);
+  assert.deepEqual(await bodies(june.secret, forAll), ['Lovely!', 'Thank you all']);
+  assert.deepEqual(await bodies(dad.secret, forAll), ['So proud', 'Thank you all']);
+  assert.deepEqual(await bodies(friend.secret, forAll), ['Gorgeous', 'Thank you all']);
+});
+await step('a reply is read only by people who can see the whole conversation', async () => {
+  const reply = await comment(owner.secret, forAll, 'He practised all week', fromDadComment.id);
+  assert.equal(reply.parentId, fromDadComment.id);
+  // A reply to a reply joins the same conversation.
+  const deeper = await comment(dad.secret, forAll, 'It shows', reply.id);
+  assert.equal(deeper.parentId, fromDadComment.id);
+  assert.deepEqual(await bodies(dad.secret, forAll), ['So proud', 'Thank you all', 'He practised all week', 'It shows']);
+  // Mum can see Robin, but not the person Robin was answering.
+  assert.deepEqual(await bodies(mum.secret, forAll), ['Lovely!', 'Thank you all']);
+  // A comment someone cannot see cannot be answered or deleted by them, and looks like nothing.
+  await comment(mum.secret, forAll, 'Hello?', fromDadComment.id, 404);
+  await expectJson(await api(`/api/media/${forAll.id}/comments/${fromDadComment.id}`, { method: 'DELETE', secret: mum.secret }), 404);
+});
+await step('the counts on the timeline add up for each person', async () => {
+  assert.deepEqual(await counts(owner.secret, forAll), [6, 0, null]);
+  assert.deepEqual(await counts(mum.secret, forAll), [2, 0, null]);
+  assert.deepEqual(await counts(dad.secret, forAll), [4, 0, null]);
+  assert.deepEqual(await counts(friend.secret, forAll), [2, 0, null]);
+  for (const person of [owner, mum, dad, friend]) {
+    assert.equal((await counts(person.secret, forAll))[0], (await bodies(person.secret, forAll)).length);
+  }
+});
+await step('commenting needs permission and something to say; a hidden photo has no comments', async () => {
+  const quiet = await joinAs({ name: 'Quiet cousin', canComment: false });
+  await comment(quiet.secret, forAll, 'Hi', undefined, 403);
+  assert.equal((await timeline(quiet.secret)).items.find((entry) => entry.id === forAll.id).canComment, false);
+  await comment(mum.secret, forAll, '   ', undefined, 400);
+  await comment(owner.secret, forMums, 'Just for you');
+  for (const outsider of [parent2, dad, friend]) {
+    await activity(outsider.secret, forMums, 404);
+    await comment(outsider.secret, forMums, 'Hi', undefined, 404);
+    await react(outsider.secret, forMums, '❤️', 404);
+  }
+  // A comment on one photo cannot be answered from another.
+  await comment(owner.secret, forMums, 'Hi', fromMumComment.id, 404);
+});
+await step('one reaction each, seen by the people who can see who left it', async () => {
+  await react(mum.secret, forAll, '❤️');
+  await react(dad.secret, forAll, '😂');
+  await react(dad.secret, forAll, '👏');
+  await react(owner.secret, forAll, '❤️');
+  await react(friend.secret, forAll, 'nice', 400);
+  const seen = async (as) => (await activity(as, forAll)).reactions.map((entry) => `${entry.by.name} ${entry.emoji}`).sort();
+  assert.deepEqual(await seen(owner.secret), ['Grandpa Dad 👏', 'Nana Mum ❤️', 'Robin ❤️']);
+  assert.deepEqual(await seen(mum.secret), ['Nana Mum ❤️', 'Robin ❤️']);
+  assert.deepEqual(await seen(friend.secret), ['Robin ❤️']);
+  assert.deepEqual((await counts(mum.secret, forAll)).slice(1), [2, '❤️']);
+  assert.deepEqual((await counts(dad.secret, forAll)).slice(1), [2, '👏']);
+  assert.deepEqual((await counts(friend.secret, forAll)).slice(1), [1, null]);
+  await expectJson(await api(`/api/media/${forAll.id}/reaction`, { method: 'DELETE', secret: mum.secret }), 200);
+  assert.deepEqual((await counts(mum.secret, forAll)).slice(1), [1, null]);
+});
+await step('people delete their own comments; a parent can delete any, and the replies go too', async () => {
+  await expectJson(await api(`/api/media/${forAll.id}/comments/${fromMumComment.id}`, { method: 'DELETE', secret: june.secret }), 403);
+  await expectJson(await api(`/api/media/${forAll.id}/comments/${fromMumComment.id}`, { method: 'DELETE', secret: mum.secret }), 200);
+  await expectJson(await api(`/api/media/${forAll.id}/comments/${fromDadComment.id}`, { method: 'DELETE', secret: parent2.secret }), 200);
+  assert.deepEqual(await bodies(owner.secret, forAll), ['Gorgeous', 'Thank you all']);
+  assert.deepEqual(await bodies(dad.secret, forAll), ['Thank you all']);
+});
+await step('removing someone removes what they wrote', async () => {
+  const guest = await joinAs({ name: 'Passing guest' });
+  const said = await comment(guest.secret, forAll, 'Hello from the guest');
+  await comment(owner.secret, forAll, 'Welcome', said.id);
+  await react(guest.secret, forAll, '😍');
+  const before = await counts(owner.secret, forAll);
+  await expectJson(await api(`/api/albums/${album.id}/members/${guest.memberId}`, { method: 'DELETE', secret: owner.secret }), 200);
+  const after = await counts(owner.secret, forAll);
+  assert.deepEqual([before[0] - after[0], before[1] - after[1]], [2, 1]);
+  assert.ok(!(await bodies(owner.secret, forAll)).some((body) => body === 'Hello from the guest' || body === 'Welcome'));
+});
+
 await step('people delete what they added; a parent can delete anything they can see', async () => {
   await expectJson(await api(`/api/media/${forAll.id}`, { method: 'DELETE', secret: friend.secret }), 403);
   await expectJson(await api(`/api/media/${fromMum.id}`, { method: 'DELETE', secret: mum.secret }), 200);

@@ -1,4 +1,5 @@
 import type { Platform } from './platform';
+import { forgetMedia } from './social';
 import { now } from './util';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -44,6 +45,7 @@ export async function runMaintenance(p: Platform): Promise<void> {
   for (const item of deleted) {
     const uploads = await p.db.all<{ id: string; storage_key: string }>('SELECT id, storage_key FROM uploads WHERE id IN (?, ?)', item.file_upload_id, item.thumb_upload_id);
     await p.db.batch([
+      ...forgetMedia(item.id),
       { sql: 'DELETE FROM media_groups WHERE media_id = ?', params: [item.id] },
       { sql: 'DELETE FROM media WHERE id = ?', params: [item.id] },
     ]);

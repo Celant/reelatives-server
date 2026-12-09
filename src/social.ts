@@ -1,0 +1,193 @@
+import type { Hono } from 'hono';
+
+import type { MemberRow } from './albums';
+import { type Platform, statement } from './platform';
+import { type AppEnv, cleanText, type Ctx, HttpError, newId, now, readJson } from './util';
+
+const MAX_COMMENT = 1000;
+/** The reactions the app offers. A fixed list keeps arbitrary text out of a field shown beside names. */
+export const REACTIONS = ['❤️', '😂', '😍', '😮', '😢', '👏'];
+/** D1 allows 100 bound values in one query. */
+const CHUNK = 80;
+
+type Params = (string | number)[];
+type FindMedia = (p: Platform, c: Ctx) => Promise<{ row: { id: string }; viewer: MemberRow }>;
+
+interface CommentRow {
+  id: string;
+  media_id: string;
+  member_id: string;
+  parent_id: string | null;
+  body: string;
+  created_at: number;
+}
+
+/**
+ * The people rule, as a SQL condition on a column holding a member id: the viewer can see
+ * themselves, parents, and anyone they share a group with. Parents see everyone.
+ */
+export function visiblePerson(viewer: MemberRow, column: string): { sql: string; params: Params } {
+  if (viewer.role === 'admin') return { sql: '1 = 1', params: [] };
+  return {
+    sql: `(${column} = ?
+      OR ${column} IN (SELECT id FROM members WHERE album_id = ? AND role = 'admin')
+      OR ${column} IN (SELECT member_id FROM group_members WHERE group_id IN (SELECT group_id FROM group_members WHERE member_id = ?)))`,
+    params: [viewer.id, viewer.album_id, viewer.id],
+  };
+}
+
+/**
+ * Which comments (`comments c`) a viewer can read: those written by someone they can see, and a
+ * reply only if they can also see who it answers, so nobody reads half a conversation. Comments
+ * that fail this are simply absent: no placeholder, and they are left out of every count.
+ */
+function visibleComment(viewer: MemberRow): { sql: string; params: Params } {
+  const author = visiblePerson(viewer, 'c.member_id');
+  const parent = visiblePerson(viewer, 'pc.member_id');
+  return {
+    sql: `${author.sql} AND (c.parent_id IS NULL OR EXISTS (SELECT 1 FROM comments pc WHERE pc.id = c.parent_id AND ${parent.sql}))`,
+    params: [...author.params, ...parent.params],
+  };
+}
+
+export interface SocialCounts {
+  comments: number;
+  reactions: number;
+  myReaction: string | null;
+}
+
+/** Comment and reaction counts for a page of the timeline, counting only what this viewer can see. */
+export async function socialCounts(p: Platform, viewer: MemberRow, mediaIds: string[]): Promise<Map<string, SocialCounts>> {
+  const counts = new Map<string, SocialCounts>(mediaIds.map((id) => [id, { comments: 0, reactions: 0, myReaction: null }]));
+  const comment = visibleComment(viewer);
+  const person = visiblePerson(viewer, 'r.member_id');
+  for (let start = 0; start < mediaIds.length; start += CHUNK) {
+    const ids = mediaIds.slice(start, start + CHUNK);
+    const marks = ids.map(() => '?').join(',');
+    const comments = await p.db.all<{ media_id: string; n: number }>(
+      `SELECT c.media_id, COUNT(*) AS n FROM comments c WHERE c.media_id IN (${marks}) AND ${comment.sql} GROUP BY c.media_id`,
+      ...ids,
+      ...comment.params,
+    );
+    for (const row of comments) counts.get(row.media_id)!.comments = row.n;
+    const reactions = await p.db.all<{ media_id: string; n: number }>(
+      `SELECT r.media_id, COUNT(*) AS n FROM reactions r WHERE r.media_id IN (${marks}) AND ${person.sql} GROUP BY r.media_id`,
+      ...ids,
+      ...person.params,
+    );
+    for (const row of reactions) counts.get(row.media_id)!.reactions = row.n;
+    const own = await p.db.all<{ media_id: string; emoji: string }>(`SELECT media_id, emoji FROM reactions WHERE member_id = ? AND media_id IN (${marks})`, viewer.id, ...ids);
+    for (const row of own) counts.get(row.media_id)!.myReaction = row.emoji;
+  }
+  return counts;
+}
+
+/** Everything a removed member wrote goes with them, including the replies to their comments. */
+export const forgetMember = (memberId: string) => [
+  statement('DELETE FROM comments WHERE parent_id IN (SELECT id FROM comments WHERE member_id = ?)', memberId),
+  statement('DELETE FROM comments WHERE member_id = ?', memberId),
+  statement('DELETE FROM reactions WHERE member_id = ?', memberId),
+];
+
+/** Run before a photo's own row is deleted for good. */
+export const forgetMedia = (mediaId: string) => [
+  statement('DELETE FROM comments WHERE media_id = ? AND parent_id IS NOT NULL', mediaId),
+  statement('DELETE FROM comments WHERE media_id = ?', mediaId),
+  statement('DELETE FROM reactions WHERE media_id = ?', mediaId),
+];
+
+export function socialRoutes(app: Hono<AppEnv>, p: Platform, findMedia: FindMedia) {
+  const names = async (ids: string[]) => {
+    const found = new Map<string, string | null>();
+    const unique = [...new Set(ids)];
+    for (let start = 0; start < unique.length; start += CHUNK) {
+      const chunk = unique.slice(start, start + CHUNK);
+      const rows = await p.db.all<{ id: string; name: string | null }>(`SELECT id, name FROM members WHERE id IN (${chunk.map(() => '?').join(',')})`, ...chunk);
+      for (const row of rows) found.set(row.id, row.name);
+    }
+    return found;
+  };
+
+  const presentComment = (viewer: MemberRow, row: CommentRow, name: string | null) => ({
+    id: row.id,
+    parentId: row.parent_id,
+    body: row.body,
+    createdAt: row.created_at,
+    by: { id: row.member_id, name },
+    mine: row.member_id === viewer.id,
+    canDelete: row.member_id === viewer.id || viewer.role === 'admin',
+  });
+
+  /** The comments and reactions on one photo, as far as this viewer can see them. */
+  app.get('/api/media/:mediaId/activity', async (c) => {
+    const { row: media, viewer } = await findMedia(p, c);
+    const rule = visibleComment(viewer);
+    const comments = await p.db.all<CommentRow>(`SELECT c.* FROM comments c WHERE c.media_id = ? AND ${rule.sql} ORDER BY c.created_at, c.id`, media.id, ...rule.params);
+    const person = visiblePerson(viewer, 'r.member_id');
+    const reactions = await p.db.all<{ member_id: string; emoji: string }>(
+      `SELECT r.member_id, r.emoji FROM reactions r WHERE r.media_id = ? AND ${person.sql} ORDER BY r.created_at`,
+      media.id,
+      ...person.params,
+    );
+    const name = await names([...comments.map((row) => row.member_id), ...reactions.map((row) => row.member_id)]);
+    return c.json({
+      comments: comments.map((row) => presentComment(viewer, row, name.get(row.member_id) ?? null)),
+      reactions: reactions.map((row) => ({ emoji: row.emoji, by: { id: row.member_id, name: name.get(row.member_id) ?? null }, mine: row.member_id === viewer.id })),
+      choices: REACTIONS,
+    });
+  });
+
+  app.post('/api/media/:mediaId/comments', async (c) => {
+    const { row: media, viewer } = await findMedia(p, c);
+    if (viewer.role !== 'admin' && viewer.can_comment !== 1) throw new HttpError(403, 'You can’t comment in this album.');
+    const input = await readJson<Record<string, unknown>>(c);
+    const body = cleanText(input.body, MAX_COMMENT);
+    if (!body) throw new HttpError(400, 'Write something first.');
+
+    let parentId: string | null = null;
+    if (typeof input.parentId === 'string') {
+      // Only a comment the writer can read can be answered. Anything else does not exist to them.
+      const rule = visibleComment(viewer);
+      const parent = await p.db.first<CommentRow>(`SELECT c.* FROM comments c WHERE c.id = ? AND c.media_id = ? AND ${rule.sql}`, input.parentId, media.id, ...rule.params);
+      if (!parent) throw new HttpError(404, 'That comment is no longer there.');
+      // A reply to a reply joins the same conversation.
+      parentId = parent.parent_id ?? parent.id;
+    }
+
+    const row: CommentRow = { id: newId(), media_id: media.id, member_id: viewer.id, parent_id: parentId, body, created_at: now() };
+    await p.db.run('INSERT INTO comments (id, media_id, member_id, parent_id, body, created_at) VALUES (?, ?, ?, ?, ?, ?)', row.id, row.media_id, row.member_id, row.parent_id, row.body, row.created_at);
+    return c.json(presentComment(viewer, row, viewer.name), 201);
+  });
+
+  /** The writer can delete a comment, and so can a parent. Its replies go with it. */
+  app.delete('/api/media/:mediaId/comments/:commentId', async (c) => {
+    const { row: media, viewer } = await findMedia(p, c);
+    const rule = visibleComment(viewer);
+    const comment = await p.db.first<CommentRow>(`SELECT c.* FROM comments c WHERE c.id = ? AND c.media_id = ? AND ${rule.sql}`, c.req.param('commentId'), media.id, ...rule.params);
+    if (!comment) throw new HttpError(404, 'Not found.');
+    if (comment.member_id !== viewer.id && viewer.role !== 'admin') throw new HttpError(403, 'You can only delete your own comments.');
+    await p.db.batch([statement('DELETE FROM comments WHERE parent_id = ?', comment.id), statement('DELETE FROM comments WHERE id = ?', comment.id)]);
+    return c.json({ deleted: comment.id });
+  });
+
+  app.put('/api/media/:mediaId/reaction', async (c) => {
+    const { row: media, viewer } = await findMedia(p, c);
+    const { emoji } = await readJson<{ emoji?: unknown }>(c);
+    if (typeof emoji !== 'string' || !REACTIONS.includes(emoji)) throw new HttpError(400, 'Choose one of the reactions on offer.');
+    await p.db.run(
+      `INSERT INTO reactions (media_id, member_id, emoji, created_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT (media_id, member_id) DO UPDATE SET emoji = excluded.emoji`,
+      media.id,
+      viewer.id,
+      emoji,
+      now(),
+    );
+    return c.json({ emoji });
+  });
+
+  app.delete('/api/media/:mediaId/reaction', async (c) => {
+    const { row: media, viewer } = await findMedia(p, c);
+    await p.db.run('DELETE FROM reactions WHERE media_id = ? AND member_id = ?', media.id, viewer.id);
+    return c.json({ emoji: null });
+  });
+}

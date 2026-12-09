@@ -196,6 +196,17 @@ export function mediaRoutes(app: Hono<AppEnv>, p: Platform) {
     return c.json({ items: await present(p, viewer, page), next: rows.length > limit && last ? `${last.taken_at}_${last.id}` : null });
   });
 
+  /** The years this person has anything from, newest first, for jumping back through a long album. */
+  app.get('/api/albums/:albumId/media/years', async (c) => {
+    const viewer = await requireMember(p, c, c.req.param('albumId'));
+    const rule = visibleTo(viewer);
+    const rows = await p.db.all<{ year: number }>(
+      `SELECT DISTINCT CAST(strftime('%Y', m.taken_at / 1000, 'unixepoch') AS INTEGER) AS year FROM media m WHERE ${rule.sql} ORDER BY year DESC`,
+      ...rule.params,
+    );
+    return c.json({ years: rows.map((row) => row.year) });
+  });
+
   /**
    * Adds one photo or video. The phone has already uploaded the file and a thumbnail; this ties
    * them to the album and says who may see them. Sending the same file twice returns the first

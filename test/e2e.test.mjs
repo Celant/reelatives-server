@@ -735,6 +735,14 @@ await step('a person lists their own passkeys and can remove one, which stops it
   await post('/api/passkeys/login/options', undefined, undefined, 404);
 });
 
+await step('the years with something in them are listed, and only for what that person can see', async () => {
+  const old = await addMedia(owner.secret, { audience: 'admins', takenAt: Date.UTC(2019, 5, 1) });
+  assert.ok((await get(`/api/albums/${album.id}/media/years`, owner.secret)).years.includes(2019));
+  assert.ok(!(await get(`/api/albums/${album.id}/media/years`, june.secret)).years.includes(2019));
+  const page = await get(`/api/albums/${album.id}/media?before=${Date.UTC(2020, 0, 1)}_0`, owner.secret);
+  assert.equal(page.items[0].id, old.id);
+});
+
 // ---------- Notifications ----------
 // When the server under test was started with PUSH_URL pointing here, what it sends is checked too.
 const capturePort = Number(process.env.PUSH_CAPTURE_PORT) || 0;

@@ -78,7 +78,7 @@ export interface Platform {
 }
 
 /** The link host built into the published app. A self-hosted server keeps this default. */
-export const DEFAULT_LINK_HOST = 'reelatives.reelatives-server.workers.dev';
+export const DEFAULT_LINK_HOST = 'reelatives.com';
 
 const list = (value: string | undefined) =>
   (value ?? '')

@@ -2,7 +2,7 @@ import type { Hono } from 'hono';
 
 import { type MemberRow, ownGroups, requireMember } from './albums';
 import { type Platform, type Statement, statement } from './platform';
-import { socialCounts, socialRoutes } from './social';
+import { socialCounts, socialRoutes, visiblePerson } from './social';
 import { serveStored, type UploadRow } from './uploads';
 import { type AppEnv, cleanText, type Ctx, HttpError, newId, now, readJson } from './util';
 
@@ -56,17 +56,8 @@ function visibleTo(viewer: MemberRow): { sql: string; params: (string | number)[
  * they could see that person in the member list. Otherwise the photo simply has no name on it.
  */
 async function visibleNames(p: Platform, viewer: MemberRow): Promise<Map<string, string | null>> {
-  const rows =
-    viewer.role === 'admin'
-      ? await p.db.all<{ id: string; name: string | null }>('SELECT id, name FROM members WHERE album_id = ?', viewer.album_id)
-      : await p.db.all<{ id: string; name: string | null }>(
-          `SELECT id, name FROM members WHERE album_id = ? AND (
-             id = ? OR role = 'admin'
-             OR id IN (SELECT member_id FROM group_members WHERE group_id IN (SELECT group_id FROM group_members WHERE member_id = ?)))`,
-          viewer.album_id,
-          viewer.id,
-          viewer.id,
-        );
+  const rule = visiblePerson(viewer, 'id');
+  const rows = await p.db.all<{ id: string; name: string | null }>(`SELECT id, name FROM members WHERE album_id = ? AND ${rule.sql}`, viewer.album_id, ...rule.params);
   return new Map(rows.map((row) => [row.id, row.name]));
 }
 

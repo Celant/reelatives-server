@@ -8,6 +8,9 @@ import { type AppEnv, cleanText, type Ctx, HttpError, inviteLink, newId, now, re
 const MAX_CHILDREN = 20;
 const MAX_GROUPS = 20;
 
+/** 'everyone': relatives see everybody in the album. 'groups': only people they share a group with. */
+export type PeopleVisibility = 'everyone' | 'groups';
+
 export interface MemberRow {
   id: string;
   album_id: string;
@@ -19,13 +22,19 @@ export interface MemberRow {
   device_name: string | null;
   created_at: number;
   joined_at: number | null;
+  /** The album's setting for who relatives can see. Filled in by `requireMember`. */
+  people_visibility?: PeopleVisibility;
 }
 
 const me = (m: MemberRow) => ({ id: m.id, name: m.name, role: m.role, canUpload: m.can_upload === 1, canComment: m.can_comment === 1 });
 
 /** The caller's own membership of an album. An album they are not in looks the same as one that does not exist. */
 export async function requireMember(p: Platform, c: Ctx, albumId: string): Promise<MemberRow> {
-  const row = await p.db.first<MemberRow>('SELECT * FROM members WHERE album_id = ? AND account_id = ?', albumId, c.var.account.id);
+  const row = await p.db.first<MemberRow>(
+    'SELECT m.*, a.people_visibility FROM members m JOIN albums a ON a.id = m.album_id WHERE m.album_id = ? AND m.account_id = ?',
+    albumId,
+    c.var.account.id,
+  );
   if (!row) throw new HttpError(404, 'Album not found.');
   return row;
 }
@@ -65,12 +74,12 @@ const insertChild = (albumId: string, child: ChildInput): Statement =>
     now(),
   );
 
-function insertGroup(albumId: string, name: string, creatorId: string, isEveryone = false): { id: string; statements: Statement[] } {
+function insertGroup(albumId: string, name: string, creatorId: string): { id: string; statements: Statement[] } {
   const id = newId();
   return {
     id,
     statements: [
-      statement('INSERT INTO share_groups (id, album_id, name, is_everyone, created_at) VALUES (?, ?, ?, ?, ?)', id, albumId, name, isEveryone ? 1 : 0, now()),
+      statement('INSERT INTO share_groups (id, album_id, name, is_everyone, created_at) VALUES (?, ?, ?, 0, ?)', id, albumId, name, now()),
       statement('INSERT INTO group_members (group_id, member_id) VALUES (?, ?)', id, creatorId),
     ],
   };
@@ -78,16 +87,17 @@ function insertGroup(albumId: string, name: string, creatorId: string, isEveryon
 
 /** Groups the member belongs to. Nobody, admins included, can see a group they are not in. */
 export async function ownGroups(p: Platform, memberId: string) {
-  const rows = await p.db.all<{ id: string; name: string; is_everyone: number }>(
-    `SELECT g.id, g.name, g.is_everyone FROM share_groups g JOIN group_members gm ON gm.group_id = g.id
-     WHERE gm.member_id = ? ORDER BY g.is_everyone DESC, g.created_at, g.rowid`,
+  return p.db.all<{ id: string; name: string }>(
+    'SELECT g.id, g.name FROM share_groups g JOIN group_members gm ON gm.group_id = g.id WHERE gm.member_id = ? ORDER BY g.created_at, g.rowid',
     memberId,
   );
-  return rows.map((g) => ({ id: g.id, name: g.name, isEveryone: g.is_everyone === 1 }));
 }
 
 async function albumDetail(p: Platform, member: MemberRow) {
-  const album = await p.db.first<{ id: string; name: string; house_rules: string }>('SELECT id, name, house_rules FROM albums WHERE id = ?', member.album_id);
+  const album = await p.db.first<{ id: string; name: string; house_rules: string; people_visibility: PeopleVisibility }>(
+    'SELECT id, name, house_rules, people_visibility FROM albums WHERE id = ?',
+    member.album_id,
+  );
   if (!album) throw new HttpError(404, 'Album not found.');
   const children = await p.db.all<{ id: string; nickname: string; birthday: string | null; due_date: string | null }>(
     'SELECT id, nickname, birthday, due_date FROM children WHERE album_id = ? ORDER BY created_at, rowid',
@@ -99,6 +109,8 @@ async function albumDetail(p: Platform, member: MemberRow) {
     houseRules: album.house_rules,
     children: children.map((child) => ({ id: child.id, nickname: child.nickname, birthday: child.birthday, dueDate: child.due_date })),
     groups: await ownGroups(p, member.id),
+    // Only parents are told the setting: a relative must not be able to tell that they are restricted.
+    ...(member.role === 'admin' ? { peopleVisibility: album.people_visibility } : {}),
     me: me(member),
   };
 }
@@ -128,7 +140,7 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
   app.post('/api/albums', async (c) => {
     const account = c.var.account;
     if (!account.isOwner && !p.config.openSignup) throw new HttpError(403, 'Only the person who runs this server can create an album.');
-    const body = await readJson<{ name?: unknown; myName?: unknown; houseRules?: unknown; children?: unknown; groups?: unknown }>(c);
+    const body = await readJson<{ name?: unknown; myName?: unknown; houseRules?: unknown; children?: unknown; groups?: unknown; peopleVisibility?: unknown }>(c);
     const name = cleanText(body.name, 60);
     const myName = cleanText(body.myName, 40);
     if (!name) throw new HttpError(400, 'The album needs a name.');
@@ -142,7 +154,14 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
     const albumId = newId();
     const memberId = newId();
     await p.db.batch([
-      statement('INSERT INTO albums (id, name, house_rules, created_at) VALUES (?, ?, ?, ?)', albumId, name, cleanText(body.houseRules, 1000) ?? '', now()),
+      statement(
+        'INSERT INTO albums (id, name, house_rules, people_visibility, created_at) VALUES (?, ?, ?, ?, ?)',
+        albumId,
+        name,
+        cleanText(body.houseRules, 1000) ?? '',
+        body.peopleVisibility === 'groups' ? 'groups' : 'everyone',
+        now(),
+      ),
       statement(
         "INSERT INTO members (id, album_id, account_id, name, role, can_upload, can_comment, created_at, joined_at) VALUES (?, ?, ?, ?, 'admin', 1, 1, ?, ?)",
         memberId,
@@ -152,7 +171,6 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
         now(),
         now(),
       ),
-      ...insertGroup(albumId, 'Whole family', memberId, true).statements,
       ...groupNames.flatMap((group) => insertGroup(albumId, group, memberId).statements),
       ...children.map((child) => insertChild(albumId, child)),
     ]);
@@ -163,11 +181,15 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
 
   app.patch('/api/albums/:albumId', async (c) => {
     const admin = await requireAdmin(p, c, c.req.param('albumId'));
-    const body = await readJson<{ name?: unknown; houseRules?: unknown }>(c);
+    const body = await readJson<{ name?: unknown; houseRules?: unknown; peopleVisibility?: unknown }>(c);
     const name = cleanText(body.name, 60);
     if (body.name !== undefined && !name) throw new HttpError(400, 'The album needs a name.');
     if (name) await p.db.run('UPDATE albums SET name = ? WHERE id = ?', name, admin.album_id);
     if (typeof body.houseRules === 'string') await p.db.run('UPDATE albums SET house_rules = ? WHERE id = ?', body.houseRules.trim().slice(0, 1000), admin.album_id);
+    if (body.peopleVisibility !== undefined) {
+      if (body.peopleVisibility !== 'everyone' && body.peopleVisibility !== 'groups') throw new HttpError(400, 'peopleVisibility must be everyone or groups.');
+      await p.db.run('UPDATE albums SET people_visibility = ? WHERE id = ?', body.peopleVisibility, admin.album_id);
+    }
     return c.json(await albumDetail(p, admin));
   });
 
@@ -211,8 +233,9 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
   });
 
   /**
-   * The people rule: a member sees another member only if they share a group. Admins see everyone
-   * and are seen by everyone, because they manage the list. Group membership is only ever reported
+   * The people rule. Admins see everyone and are seen by everyone, because they manage the list.
+   * Relatives see everyone too unless the album keeps them to their own groups, and then they see
+   * only people they share a group with. Group membership is only ever reported
    * for groups the caller is in, so a group they are outside of leaves no trace.
    */
   app.get('/api/albums/:albumId/members', async (c) => {
@@ -227,7 +250,7 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
     for (const row of shared) groupsOf.set(row.member_id, [...(groupsOf.get(row.member_id) ?? []), row.group_id]);
 
     const members = rows
-      .filter((m) => isAdmin || (m.joined_at !== null && (m.role === 'admin' || m.id === viewer.id || groupsOf.has(m.id))))
+      .filter((m) => isAdmin || (m.joined_at !== null && (viewer.people_visibility === 'everyone' || m.role === 'admin' || m.id === viewer.id || groupsOf.has(m.id))))
       .map((m) => ({
         id: m.id,
         name: m.name,
@@ -249,15 +272,11 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
 
     // An admin can only put someone into groups the admin is in; the rest are invisible to them.
     const mine = await ownGroups(p, admin.id);
-    const everyone = mine.find((group) => group.isEveryone);
-    const requested = Array.isArray(body.groupIds) ? body.groupIds : everyone ? [everyone.id] : [];
     const groupIds = new Set<string>();
-    for (const id of requested) {
+    for (const id of Array.isArray(body.groupIds) ? body.groupIds : []) {
       if (!mine.some((group) => group.id === id)) throw new HttpError(400, 'Unknown group.');
       groupIds.add(id as string);
     }
-    // Admins manage everyone, so they are always in the whole-family group.
-    if (role === 'admin' && everyone) groupIds.add(everyone.id);
 
     const memberId = newId();
     await p.db.batch([
@@ -275,6 +294,30 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
       ...[...groupIds].map((groupId) => statement('INSERT INTO group_members (group_id, member_id) VALUES (?, ?)', groupId, memberId)),
     ]);
     return c.json({ memberId, link: inviteLink(p, c, await mintInvite(p, 'member', memberId)) }, 201);
+  });
+
+  /**
+   * Which groups someone is in. A parent decides only for the groups the parent is in; the
+   * person's place in any other group is untouched, and stays invisible to this parent.
+   */
+  app.put('/api/albums/:albumId/members/:memberId/groups', async (c) => {
+    const admin = await requireAdmin(p, c, c.req.param('albumId'));
+    const member = await p.db.first<MemberRow>('SELECT * FROM members WHERE id = ? AND album_id = ?', c.req.param('memberId'), admin.album_id);
+    if (!member) throw new HttpError(404, 'Member not found.');
+    const body = await readJson<{ groupIds?: unknown }>(c);
+    const mine = (await ownGroups(p, admin.id)).map((group) => group.id);
+    const chosen = new Set<string>();
+    for (const id of Array.isArray(body.groupIds) ? body.groupIds : []) {
+      if (!mine.includes(id as string)) throw new HttpError(400, 'Unknown group.');
+      chosen.add(id as string);
+    }
+    // Nobody is taken out of a group by leaving it off their own list: the creator stays.
+    if (member.id === admin.id) throw new HttpError(400, 'You are in every group you can see.');
+    await p.db.batch([
+      ...mine.map((groupId) => statement('DELETE FROM group_members WHERE group_id = ? AND member_id = ?', groupId, member.id)),
+      ...[...chosen].map((groupId) => statement('INSERT INTO group_members (group_id, member_id) VALUES (?, ?)', groupId, member.id)),
+    ]);
+    return c.json({ memberId: member.id, groupIds: [...chosen] });
   });
 
   /**

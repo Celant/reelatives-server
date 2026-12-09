@@ -24,10 +24,11 @@ interface CommentRow {
 
 /**
  * The people rule, as a SQL condition on a column holding a member id: the viewer can see
- * themselves, parents, and anyone they share a group with. Parents see everyone.
+ * themselves, parents, and anyone they share a group with. Parents see everyone, and so do
+ * relatives unless the album keeps them to their own groups.
  */
 export function visiblePerson(viewer: MemberRow, column: string): { sql: string; params: Params } {
-  if (viewer.role === 'admin') return { sql: '1 = 1', params: [] };
+  if (viewer.role === 'admin' || viewer.people_visibility === 'everyone') return { sql: '1 = 1', params: [] };
   return {
     sql: `(${column} = ?
       OR ${column} IN (SELECT id FROM members WHERE album_id = ? AND role = 'admin')

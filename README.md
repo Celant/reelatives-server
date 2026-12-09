@@ -109,7 +109,7 @@ npm install
 echo 'ADMIN_TOKEN=dev-admin-token' > .dev.vars
 npm run db:local     # creates the local D1 database
 npm run dev          # the Worker, at http://localhost:8787
-npm test             # in another terminal: 53 end-to-end checks
+npm test             # in another terminal: 56 end-to-end checks
 ```
 
 `npm test` drives a running server through the whole flow: owner set-up, an album with children and groups, named and unnamed invites, who can see whom, an interrupted upload, and a software passkey. Point it at any server with `node test/e2e.test.mjs <url> <admin-token>`. It passes against the Worker, the Node process and the Docker image.

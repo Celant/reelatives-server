@@ -3,7 +3,7 @@ import type { Hono } from 'hono';
 import { mintInvite } from './auth';
 import { type Platform, type Statement, statement } from './platform';
 import { forgetMember, visiblePerson } from './social';
-import { type AppEnv, cleanText, type Ctx, HttpError, inviteLink, newId, now, readJson, sha256Hex } from './util';
+import { type AppEnv, cleanText, type Ctx, HttpError, inviteLink, newId, now, randomToken, readJson, sha256Hex } from './util';
 
 const MAX_CHILDREN = 20;
 const MAX_GROUPS = 20;
@@ -20,9 +20,11 @@ export interface MemberRow {
   device_name: string | null;
   created_at: number;
   joined_at: number | null;
+  /** 1 for someone who came in through a review link. */
+  guest: number;
 }
 
-const me = (m: MemberRow) => ({ id: m.id, name: m.name, role: m.role, canUpload: m.can_upload === 1, canComment: m.can_comment === 1 });
+const me = (m: MemberRow) => ({ id: m.id, name: m.name, role: m.role, canUpload: m.can_upload === 1, canComment: m.can_comment === 1, guest: m.guest === 1 });
 
 /** The caller's own membership of an album. An album they are not in looks the same as one that does not exist. */
 export async function requireMember(p: Platform, c: Ctx, albumId: string): Promise<MemberRow> {
@@ -139,6 +141,88 @@ export const forgetKeepApart = (memberId: string, albumId: string): Statement[] 
   statement('DELETE FROM keep_apart WHERE album_id = ? AND id NOT IN (SELECT rule_id FROM keep_apart_sides)', albumId),
 ];
 
+/**
+ * How much an album holds and how much it may. Deleted items stop counting at once, though their
+ * files linger for a while. An album made by the server's owner has no limit.
+ */
+export async function storage(p: Platform, albumId: string): Promise<{ used: number; limit: number | null }> {
+  const used = await p.db.first<{ n: number }>(
+    `SELECT COALESCE(SUM(u.total_size), 0) AS n FROM media m JOIN uploads u ON u.id IN (m.file_upload_id, m.thumb_upload_id)
+     WHERE m.album_id = ? AND m.deleted_at IS NULL`,
+    albumId,
+  );
+  const maker = await p.db.first<{ is_owner: number | null }>('SELECT acc.is_owner FROM albums a LEFT JOIN accounts acc ON acc.id = a.created_by WHERE a.id = ?', albumId);
+  return { used: used?.n ?? 0, limit: maker?.is_owner === 1 ? null : p.config.albumBytes };
+}
+
+/**
+ * Everything needed to take one person out of an album. What they added stays, without their
+ * name on it: the photos are of the parents' child, and are not the relative's to take back.
+ */
+export async function removeMember(p: Platform, member: MemberRow): Promise<Statement[]> {
+  const statements = [
+    statement('UPDATE members SET invited_by = NULL WHERE invited_by = ?', member.id),
+    statement('DELETE FROM invites WHERE member_id = ?', member.id),
+    statement('DELETE FROM group_members WHERE member_id = ?', member.id),
+    ...forgetKeepApart(member.id, member.album_id),
+    statement('UPDATE media SET member_id = NULL WHERE member_id = ?', member.id),
+    ...forgetMember(member.id),
+    statement('DELETE FROM push_sent WHERE member_id = ?', member.id),
+    statement('DELETE FROM members WHERE id = ?', member.id),
+  ];
+  if (member.account_id) {
+    const other = await p.db.first('SELECT 1 FROM members WHERE account_id = ? AND id != ? LIMIT 1', member.account_id, member.id);
+    if (!other) statements.push(statement('DELETE FROM sessions WHERE account_id = ?', member.account_id));
+  }
+  return statements;
+}
+
+/** Deletes an album and everything in it, for everyone. The files themselves are purged by the next housekeeping runs. */
+export function deleteAlbum(albumId: string): Statement[] {
+  const media = '(SELECT id FROM media WHERE album_id = ?)';
+  const people = '(SELECT id FROM members WHERE album_id = ?)';
+  return [
+    statement(`DELETE FROM comments WHERE parent_id IS NOT NULL AND media_id IN ${media}`, albumId),
+    statement(`DELETE FROM comments WHERE media_id IN ${media}`, albumId),
+    statement(`DELETE FROM reactions WHERE media_id IN ${media}`, albumId),
+    statement(`DELETE FROM media_views WHERE media_id IN ${media}`, albumId),
+    statement(`DELETE FROM media_groups WHERE media_id IN ${media}`, albumId),
+    statement(`DELETE FROM hidden WHERE member_id IN ${people}`, albumId),
+    statement('DELETE FROM reports WHERE album_id = ?', albumId),
+    // A finished upload that belongs to nothing is purged once it is old; these are made old now.
+    statement(
+      `UPDATE uploads SET completed_at = 0 WHERE id IN (SELECT file_upload_id FROM media WHERE album_id = ? UNION SELECT thumb_upload_id FROM media WHERE album_id = ?)`,
+      albumId,
+      albumId,
+    ),
+    statement('DELETE FROM media WHERE album_id = ?', albumId),
+    statement('DELETE FROM keep_apart_sides WHERE rule_id IN (SELECT id FROM keep_apart WHERE album_id = ?)', albumId),
+    statement('DELETE FROM keep_apart WHERE album_id = ?', albumId),
+    statement('DELETE FROM group_members WHERE group_id IN (SELECT id FROM share_groups WHERE album_id = ?)', albumId),
+    statement('DELETE FROM share_groups WHERE album_id = ?', albumId),
+    statement(`DELETE FROM invites WHERE member_id IN ${people}`, albumId),
+    statement(`DELETE FROM push_sent WHERE member_id IN ${people}`, albumId),
+    statement('DELETE FROM review_links WHERE album_id = ?', albumId),
+    statement('DELETE FROM children WHERE album_id = ?', albumId),
+    // People who were only ever in this album are signed out. Whoever runs the server is not.
+    statement(
+      `DELETE FROM sessions WHERE account_id IN (SELECT account_id FROM members WHERE album_id = ? AND account_id IS NOT NULL)
+         AND account_id NOT IN (SELECT account_id FROM members WHERE album_id != ? AND account_id IS NOT NULL)
+         AND account_id NOT IN (SELECT id FROM accounts WHERE is_owner = 1)`,
+      albumId,
+      albumId,
+    ),
+    statement('UPDATE members SET invited_by = NULL WHERE album_id = ?', albumId),
+    statement('DELETE FROM members WHERE album_id = ?', albumId),
+    statement('DELETE FROM albums WHERE id = ?', albumId),
+  ];
+}
+
+/** Comments someone has reported that no parent has decided about yet. */
+async function openReports(p: Platform, albumId: string): Promise<number> {
+  return (await p.db.first<{ n: number }>('SELECT COUNT(*) AS n FROM reports WHERE album_id = ? AND for_parents = 1 AND parents_done_at IS NULL', albumId))?.n ?? 0;
+}
+
 async function albumDetail(p: Platform, member: MemberRow) {
   const album = await p.db.first<{ id: string; name: string; house_rules: string; seen_by: number }>('SELECT id, name, house_rules, seen_by FROM albums WHERE id = ?', member.album_id);
   if (!album) throw new HttpError(404, 'Album not found.');
@@ -154,7 +238,9 @@ async function albumDetail(p: Platform, member: MemberRow) {
     children: children.map((child) => ({ id: child.id, nickname: child.nickname, birthday: child.birthday, dueDate: child.due_date })),
     // Groups and keep-apart rules are for parents. A relative is told nothing of either.
     groups: member.role === 'admin' ? await ownGroups(p, member.id) : [],
-    ...(member.role === 'admin' ? { keepApart: await keepApartRules(p, album.id), waiting: await waitingCount(p, album.id) } : {}),
+    ...(member.role === 'admin'
+      ? { keepApart: await keepApartRules(p, album.id), waiting: await waitingCount(p, album.id), reports: await openReports(p, album.id), storage: await storage(p, album.id) }
+      : {}),
     me: me(member),
   };
 }
@@ -195,10 +281,16 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
       .filter((group): group is string => group !== null)
       .slice(0, MAX_GROUPS);
 
+    if (!account.isOwner) {
+      // Someone who signed up needs a way back in before they have anything to lose, and gets one album.
+      if (!(await p.db.first('SELECT 1 FROM passkeys WHERE account_id = ? LIMIT 1', account.id))) throw new HttpError(403, 'Save a passkey first.');
+      if (await p.db.first('SELECT 1 FROM albums WHERE created_by = ? LIMIT 1', account.id)) throw new HttpError(403, 'You already have an album here.');
+    }
+
     const albumId = newId();
     const memberId = newId();
     await p.db.batch([
-      statement('INSERT INTO albums (id, name, house_rules, created_at) VALUES (?, ?, ?, ?)', albumId, name, cleanText(body.houseRules, 1000) ?? '', now()),
+      statement('INSERT INTO albums (id, name, house_rules, created_at, created_by) VALUES (?, ?, ?, ?, ?)', albumId, name, cleanText(body.houseRules, 1000) ?? '', now(), account.id),
       statement(
         "INSERT INTO members (id, album_id, account_id, name, role, can_upload, can_comment, created_at, joined_at) VALUES (?, ?, ?, ?, 'admin', 1, 1, ?, ?)",
         memberId,
@@ -447,22 +539,48 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
     if (member.id === admin.id) throw new HttpError(400, 'You cannot remove yourself.');
     if (member.role === 'admin' && member.joined_at !== null) throw new HttpError(403, 'A parent who has joined cannot be removed by another parent.');
 
-    const statements = [
-      statement('UPDATE members SET invited_by = NULL WHERE invited_by = ?', member.id),
-      statement('DELETE FROM invites WHERE member_id = ?', member.id),
-      statement('DELETE FROM group_members WHERE member_id = ?', member.id),
-      ...forgetKeepApart(member.id, admin.album_id),
-      // What they added stays in the album, without their name on it.
-      statement('UPDATE media SET member_id = NULL WHERE member_id = ?', member.id),
-      ...forgetMember(member.id),
-      statement('DELETE FROM push_sent WHERE member_id = ?', member.id),
-      statement('DELETE FROM members WHERE id = ?', member.id),
-    ];
-    if (member.account_id) {
-      const other = await p.db.first('SELECT 1 FROM members WHERE account_id = ? AND id != ? LIMIT 1', member.account_id, member.id);
-      if (!other) statements.push(statement('DELETE FROM sessions WHERE account_id = ?', member.account_id));
-    }
-    await p.db.batch(statements);
+    await p.db.batch(await removeMember(p, member));
     return c.json({ removed: member.id });
   });
+
+  /**
+   * A standing link into this album for app store reviewers, for whoever runs the server. It does
+   * not expire and each use joins as a new guest, so it only suits an album made to be shown.
+   */
+  const reviewAlbum = async (c: Ctx) => {
+    const admin = await requireAdmin(p, c, c.req.param('albumId') ?? '');
+    if (!c.var.account.isOwner) throw new HttpError(403, 'Only the person who runs this server can do that.');
+    return admin;
+  };
+
+  app.get('/api/albums/:albumId/review-link', async (c) => {
+    const admin = await reviewAlbum(c);
+    const link = await p.db.first<{ created_at: number }>('SELECT created_at FROM review_links WHERE album_id = ?', admin.album_id);
+    const guests = await p.db.first<{ n: number }>('SELECT COUNT(*) AS n FROM members WHERE album_id = ? AND guest = 1', admin.album_id);
+    return c.json({ exists: link !== null, createdAt: link?.created_at ?? null, guests: guests?.n ?? 0 });
+  });
+
+  /** Makes the link, replacing any earlier one. The link is shown once: only its hash is kept. */
+  app.post('/api/albums/:albumId/review-link', async (c) => {
+    const admin = await reviewAlbum(c);
+    const token = randomToken(16);
+    await p.db.batch([
+      statement('DELETE FROM review_links WHERE album_id = ?', admin.album_id),
+      statement('INSERT INTO review_links (token_hash, album_id, created_at) VALUES (?, ?, ?)', await sha256Hex(token), admin.album_id, now()),
+    ]);
+    return c.json({ link: inviteLink(p, c, token) }, 201);
+  });
+
+  /** Revokes the link. Guests who already came in are removed too. */
+  app.delete('/api/albums/:albumId/review-link', async (c) => {
+    const admin = await reviewAlbum(c);
+    await p.db.run('DELETE FROM review_links WHERE album_id = ?', admin.album_id);
+    for (const guest of await p.db.all<MemberRow>('SELECT * FROM members WHERE album_id = ? AND guest = 1', admin.album_id)) await removeGuest(p, guest);
+    return c.json({ exists: false });
+  });
+}
+
+/** A guest's photos go with them: nobody chose to keep them. */
+export async function removeGuest(p: Platform, guest: MemberRow): Promise<void> {
+  await p.db.batch([statement('UPDATE media SET deleted_at = ? WHERE member_id = ? AND deleted_at IS NULL', now(), guest.id), ...(await removeMember(p, guest))]);
 }

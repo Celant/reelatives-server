@@ -32,9 +32,9 @@ const server = serve({ fetch: createApp(platform).fetch, port }, async () => {
   if (!(await ownerExists(platform))) console.log(`Nobody owns this server yet. Open ${address} in a browser to set it up.`);
 });
 
-const DAY_MS = 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
 const maintain = () => runMaintenance(platform).catch((error) => console.error('Maintenance failed', error));
 setTimeout(maintain, 60_000).unref();
-setInterval(maintain, DAY_MS).unref();
+setInterval(maintain, HOUR_MS).unref();
 
 for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, () => server.close(() => process.exit(0)));

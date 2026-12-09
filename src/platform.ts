@@ -57,8 +57,18 @@ export interface Config {
   pushUrl: string;
   appStoreUrl: string;
   playStoreUrl: string;
-  /** Lets whoever runs the server mint an owner link from the command line. */
+  /** Lets whoever runs the server mint an owner link from the command line, and read reports sent to the server. */
   adminToken: string | null;
+  /** The most one album made by sign-up may hold, in bytes. Null for no limit. Albums made by the server's owner are never limited. */
+  albumBytes: number | null;
+  /** How many accounts one network address may create in a day, and how many the whole server may. */
+  signupsPerAddress: number;
+  signupsPerDay: number;
+  /** Where to send a line of text when a report arrives for the server. Any chat or notification webhook that accepts {"text": "..."}. */
+  reportWebhook: string;
+  /** Where the terms and privacy policy can be read. Shown before sign-up. */
+  termsUrl: string;
+  privacyUrl: string;
 }
 
 export interface Platform {
@@ -79,11 +89,13 @@ const list = (value: string | undefined) =>
 /** Reads settings from environment variables (Node) or Worker vars (Cloudflare). All are optional. */
 export function readConfig(vars: Record<string, unknown>): Config {
   const text = (name: string) => (typeof vars[name] === 'string' ? (vars[name] as string).trim() : '');
+  const count = (name: string, fallback: number) => (/^\d+$/.test(text(name)) ? Number(text(name)) : fallback);
+  const openSignup = text('OPEN_SIGNUP') === 'true';
   return {
     serverName: text('SERVER_NAME') || 'Reelatives',
     linkHost: text('LINK_HOST') || DEFAULT_LINK_HOST,
     publicUrl: text('PUBLIC_URL').replace(/\/+$/, '') || null,
-    openSignup: text('OPEN_SIGNUP') === 'true',
+    openSignup,
     appleAppId: text('APPLE_APP_ID') || 'AA6U7S22VW.io.outpostgroup.reelatives',
     androidPackage: text('ANDROID_PACKAGE') || 'io.outpostgroup.reelatives',
     androidCertSha256: list(text('ANDROID_CERT_SHA256')),
@@ -91,6 +103,13 @@ export function readConfig(vars: Record<string, unknown>): Config {
     appStoreUrl: text('APP_STORE_URL'),
     playStoreUrl: text('PLAY_STORE_URL'),
     adminToken: text('ADMIN_TOKEN') || null,
+    // 5 GB each once anyone can sign up; no limit on a family's own server.
+    albumBytes: count('ALBUM_BYTES', openSignup ? 5 * 1024 ** 3 : 0) || null,
+    signupsPerAddress: count('SIGNUPS_PER_ADDRESS', 10),
+    signupsPerDay: count('SIGNUPS_PER_DAY', 300),
+    reportWebhook: text('REPORT_WEBHOOK'),
+    termsUrl: text('TERMS_URL'),
+    privacyUrl: text('PRIVACY_URL'),
     pushUrl: text('PUSH_URL') === 'off' ? '' : text('PUSH_URL') || 'https://exp.host/--/api/v2/push/send',
   };
 }

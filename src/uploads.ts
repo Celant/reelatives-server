@@ -88,6 +88,16 @@ export function uploadRoutes(app: Hono<AppEnv>, p: Platform) {
     }
     const contentType = typeof body.contentType === 'string' && body.contentType ? body.contentType.slice(0, 100) : 'application/octet-stream';
 
+    // What one account has sent but not yet put in an album is limited too, so the album limit cannot be walked around.
+    if (p.config.albumBytes !== null && !c.var.account.isOwner) {
+      const loose = await p.db.first<{ n: number }>(
+        `SELECT COALESCE(SUM(total_size), 0) AS n FROM uploads WHERE account_id = ?
+           AND id NOT IN (SELECT file_upload_id FROM media) AND id NOT IN (SELECT thumb_upload_id FROM media)`,
+        c.var.account.id,
+      );
+      if ((loose?.n ?? 0) + size > p.config.albumBytes) throw new HttpError(403, 'This album is full. Nothing has been deleted.');
+    }
+
     const id = newId();
     const key = `uploads/${id}`;
     const storageUploadId = await p.storage.createMultipart(key, contentType);

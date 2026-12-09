@@ -1,11 +1,13 @@
 import type { Hono } from 'hono';
 
-import { type Platform, statement } from './platform';
+import { type Platform, type Statement, statement } from './platform';
 import { type Account, type AppEnv, cleanText, type Ctx, HttpError, inviteLink, newId, now, randomToken, readJson, sha256Hex } from './util';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 export const INVITE_LIFETIME_MS = 7 * DAY_MS;
 const OWNER_LINK_LIFETIME_MS = DAY_MS;
+/** How many guests a review link lets in at once. They are cleared out after a while. */
+const MAX_GUESTS = 200;
 
 /**
  * Identifies the caller from the device secret in the Authorization header.
@@ -17,7 +19,7 @@ export async function requireAccount(p: Platform, c: Ctx): Promise<Account> {
   const secret = header.startsWith('Bearer ') ? header.slice(7) : '';
   if (!secret) throw new HttpError(401, 'Not signed in.');
   const row = await p.db.first<{ id: string; is_owner: number }>(
-    'SELECT a.id, a.is_owner FROM sessions s JOIN accounts a ON a.id = s.account_id WHERE s.secret_hash = ?',
+    'SELECT a.id, a.is_owner FROM sessions s JOIN accounts a ON a.id = s.account_id WHERE s.secret_hash = ? AND a.deleted_at IS NULL',
     await sha256Hex(secret),
   );
   if (!row) throw new HttpError(401, 'Not signed in.');
@@ -91,11 +93,48 @@ async function findInvite(p: Platform, token: string): Promise<InviteRow> {
   return row;
 }
 
+/** For routes meant for whoever runs the server, from the command line. */
+export async function requireAdminToken(p: Platform, c: Ctx): Promise<void> {
+  if (!p.config.adminToken) throw new HttpError(503, 'ADMIN_TOKEN is not configured on this server.');
+  const supplied = c.req.header('x-admin-token') ?? '';
+  if ((await sha256Hex(supplied)) !== (await sha256Hex(p.config.adminToken))) throw new HttpError(403, 'Wrong admin token.');
+}
+
+/** A standing link for app store reviewers, if that is what this token is. */
+async function findReviewLink(p: Platform, token: string) {
+  return p.db.first<{ album_id: string; album_name: string; house_rules: string }>(
+    'SELECT r.album_id, a.name AS album_name, a.house_rules FROM review_links r JOIN albums a ON a.id = r.album_id WHERE r.token_hash = ?',
+    await sha256Hex(token),
+  );
+}
+
+/**
+ * Keeps an open server from being filled by one person or one script: a limit per network
+ * address, and a limit for the whole server that acts as a fuse.
+ */
+async function allowSignup(p: Platform, c: Ctx): Promise<Statement> {
+  // Only an address the platform vouches for is counted. A header anyone can set would be no limit at all.
+  const address = c.req.header('cf-connecting-ip') ?? '';
+  const hash = address ? await sha256Hex(`signup\n${address}`) : '';
+  const since = now() - DAY_MS;
+  const total = (await p.db.first<{ n: number }>('SELECT COUNT(*) AS n FROM signups WHERE created_at > ?', since))?.n ?? 0;
+  if (total >= p.config.signupsPerDay) throw new HttpError(503, 'Too many people are signing up right now. Try again tomorrow.');
+  if (hash) {
+    const mine = (await p.db.first<{ n: number }>('SELECT COUNT(*) AS n FROM signups WHERE address_hash = ? AND created_at > ?', hash, since))?.n ?? 0;
+    if (mine >= p.config.signupsPerAddress) throw new HttpError(403, 'Too many albums have been started from this network today. Try again tomorrow.');
+  }
+  return statement('INSERT INTO signups (address_hash, created_at) VALUES (?, ?)', hash, now());
+}
+
 export function authRoutes(app: Hono<AppEnv>, p: Platform) {
   /** Lets the link page and the app say who is inviting whom before anything is joined. */
   app.get('/api/invites/:token', async (c) => {
-    const invite = await findInvite(p, c.req.param('token'));
     c.header('access-control-allow-origin', '*');
+    const review = await findReviewLink(p, c.req.param('token'));
+    if (review) {
+      return c.json({ kind: 'member', serverName: p.config.serverName, albumId: review.album_id, albumName: review.album_name, invitedBy: null, memberName: null, houseRules: review.house_rules, returning: false });
+    }
+    const invite = await findInvite(p, c.req.param('token'));
     if (invite.kind === 'owner') {
       return c.json({ kind: 'owner', serverName: p.config.serverName, returning: await ownerExists(p) });
     }
@@ -115,6 +154,29 @@ export function authRoutes(app: Hono<AppEnv>, p: Platform) {
   app.post('/api/join', async (c) => {
     const body = await readJson<{ token?: unknown; name?: unknown; deviceName?: unknown }>(c);
     if (typeof body.token !== 'string' || !body.token) throw new HttpError(400, 'token is required.');
+
+    // A review link is never used up: each person who opens it joins as a guest of their own.
+    const review = await findReviewLink(p, body.token);
+    if (review) {
+      const guests = await p.db.first<{ n: number }>('SELECT COUNT(*) AS n FROM members WHERE album_id = ? AND guest = 1', review.album_id);
+      if ((guests?.n ?? 0) >= MAX_GUESTS) throw new HttpError(403, 'This link is busy. Try again later.');
+      const accountId = newId();
+      await p.db.batch([
+        statement('INSERT INTO accounts (id, is_owner, created_at) VALUES (?, 0, ?)', accountId, now()),
+        statement(
+          "INSERT INTO members (id, album_id, account_id, name, role, can_upload, can_comment, device_name, created_at, joined_at, guest) VALUES (?, ?, ?, ?, 'member', 1, 1, ?, ?, ?, 1)",
+          newId(),
+          review.album_id,
+          accountId,
+          cleanText(body.name, 40) ?? 'Guest',
+          cleanText(body.deviceName, 80),
+          now(),
+          now(),
+        ),
+      ]);
+      return c.json({ accountId, secret: await createSession(p, accountId, body.deviceName), albumId: review.album_id }, 201);
+    }
+
     const invite = await findInvite(p, body.token);
 
     const joining = invite.kind === 'member' && invite.account_id === null;
@@ -150,17 +212,17 @@ export function authRoutes(app: Hono<AppEnv>, p: Platform) {
   /** On a server that is open to the public, anyone may start an account and then an album. */
   app.post('/api/signup', async (c) => {
     if (!p.config.openSignup) throw new HttpError(403, 'This server is not open for new albums.');
-    const body = await readJson<{ deviceName?: unknown }>(c);
+    const body = await readJson<{ deviceName?: unknown; acceptedTerms?: unknown }>(c);
+    if (body.acceptedTerms !== true) throw new HttpError(400, 'Agree to the terms to continue.');
+    const counted = await allowSignup(p, c);
     const accountId = newId();
-    await p.db.run('INSERT INTO accounts (id, is_owner, created_at) VALUES (?, 0, ?)', accountId, now());
+    await p.db.batch([statement('INSERT INTO accounts (id, is_owner, created_at, terms_at) VALUES (?, 0, ?, ?)', accountId, now(), now()), counted]);
     return c.json({ accountId, secret: await createSession(p, accountId, body.deviceName), albumId: null }, 201);
   });
 
   /** For whoever runs the server: a link that sets up the owner, or signs a locked-out owner back in. */
   app.post('/api/admin/owner-link', async (c) => {
-    if (!p.config.adminToken) throw new HttpError(503, 'ADMIN_TOKEN is not configured on this server.');
-    const supplied = c.req.header('x-admin-token') ?? '';
-    if ((await sha256Hex(supplied)) !== (await sha256Hex(p.config.adminToken))) throw new HttpError(403, 'Wrong admin token.');
+    await requireAdminToken(p, c);
     return c.json({ link: inviteLink(p, c, await mintOwnerLink(p)) }, 201);
   });
 }

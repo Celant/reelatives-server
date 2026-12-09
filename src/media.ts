@@ -1,9 +1,10 @@
 import type { Hono } from 'hono';
 
-import { type MemberRow, ownGroups, requireMember } from './albums';
+import { type MemberRow, ownGroups, requireMember, storage } from './albums';
 import { type Platform, type Statement, statement } from './platform';
 import { notify } from './push';
 import { recentRoutes, seenByOn, seenCounts } from './recent';
+import { reportRoutes } from './reports';
 import { socialCounts, socialRoutes, visiblePerson } from './social';
 import { serveStored, type UploadRow } from './uploads';
 import { type AppEnv, cleanText, type Ctx, HttpError, newId, now, readJson } from './util';
@@ -50,8 +51,10 @@ function visibleTo(viewer: MemberRow): { sql: string; params: (string | number)[
         OR (m.audience = 'groups' AND EXISTS (
           SELECT 1 FROM media_groups mg JOIN group_members gm ON gm.group_id = mg.group_id
           WHERE mg.media_id = m.id AND gm.member_id = ?))
-      )`,
-    params: [viewer.album_id, viewer.id, viewer.role === 'admin' ? 1 : 0, viewer.id],
+      )
+      AND m.id NOT IN (SELECT target_id FROM hidden WHERE member_id = ? AND kind = 'media')
+      AND (m.member_id IS NULL OR m.member_id NOT IN (SELECT target_id FROM hidden WHERE member_id = ? AND kind = 'person'))`,
+    params: [viewer.album_id, viewer.id, viewer.role === 'admin' ? 1 : 0, viewer.id, viewer.id, viewer.id],
   };
 }
 
@@ -184,6 +187,7 @@ export function mediaRoutes(app: Hono<AppEnv>, p: Platform) {
     return (await q.db.first(`SELECT 1 FROM media m WHERE m.id = ? AND ${rule.sql}`, mediaId, ...rule.params)) !== null;
   });
   recentRoutes(app, p, { visibleTo, present, requireMedia });
+  reportRoutes(app, p, requireMedia);
 
   /** The timeline, newest first, a page at a time. `before` is the `next` value of the previous page. */
   app.get('/api/albums/:albumId/media', async (c) => {
@@ -248,6 +252,9 @@ export function mediaRoutes(app: Hono<AppEnv>, p: Platform) {
     if (await p.db.first('SELECT 1 FROM media WHERE file_upload_id IN (?, ?) OR thumb_upload_id IN (?, ?)', file.id, thumb.id, file.id, thumb.id)) {
       throw new HttpError(409, 'That upload has already been used.');
     }
+
+    const room = await storage(p, member.album_id);
+    if (room.limit !== null && room.used + file.total_size + thumb.total_size > room.limit) throw new HttpError(403, 'This album is full. Nothing has been deleted.');
 
     const id = newId();
     const statements: Statement[] = [

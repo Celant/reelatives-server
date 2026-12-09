@@ -31,14 +31,16 @@ interface CommentRow {
  * seen by everyone.
  */
 export function visiblePerson(viewer: MemberRow, column: string): { sql: string; params: Params } {
-  if (viewer.role === 'admin') return { sql: '1 = 1', params: [] };
+  // Anyone, a parent included, can also hide a person from their own view.
+  const shown = `(${column} IS NULL OR ${column} NOT IN (SELECT target_id FROM hidden WHERE member_id = ? AND kind = 'person'))`;
+  if (viewer.role === 'admin') return { sql: shown, params: [viewer.id] };
   return {
-    sql: `(${column} IN (SELECT id FROM members WHERE album_id = ? AND role = 'admin')
+    sql: `((${column} IN (SELECT id FROM members WHERE album_id = ? AND role = 'admin')
       OR ${column} NOT IN (
         SELECT theirs.member_id FROM keep_apart_sides mine
         JOIN keep_apart_sides theirs ON theirs.rule_id = mine.rule_id AND theirs.side != mine.side
-        WHERE mine.member_id = ?))`,
-    params: [viewer.album_id, viewer.id],
+        WHERE mine.member_id = ?)) AND ${shown})`,
+    params: [viewer.album_id, viewer.id, viewer.id],
   };
 }
 
@@ -51,8 +53,10 @@ export function visibleComment(viewer: MemberRow): { sql: string; params: Params
   const author = visiblePerson(viewer, 'c.member_id');
   const parent = visiblePerson(viewer, 'pc.member_id');
   return {
-    sql: `${author.sql} AND (c.parent_id IS NULL OR EXISTS (SELECT 1 FROM comments pc WHERE pc.id = c.parent_id AND ${parent.sql}))`,
-    params: [...author.params, ...parent.params],
+    // A comment the viewer has reported is gone for them, whatever is decided about it.
+    sql: `${author.sql} AND (c.parent_id IS NULL OR EXISTS (SELECT 1 FROM comments pc WHERE pc.id = c.parent_id AND ${parent.sql}))
+      AND c.id NOT IN (SELECT target_id FROM hidden WHERE member_id = ? AND kind = 'comment')`,
+    params: [...author.params, ...parent.params, viewer.id],
   };
 }
 
@@ -94,6 +98,8 @@ export const forgetMember = (memberId: string) => [
   statement('DELETE FROM comments WHERE member_id = ?', memberId),
   statement('DELETE FROM reactions WHERE member_id = ?', memberId),
   statement('DELETE FROM media_views WHERE member_id = ?', memberId),
+  statement("DELETE FROM hidden WHERE member_id = ? OR (kind = 'person' AND target_id = ?)", memberId, memberId),
+  statement('UPDATE reports SET reporter_id = NULL WHERE reporter_id = ?', memberId),
 ];
 
 /** Run before a photo's own row is deleted for good. */
@@ -102,6 +108,8 @@ export const forgetMedia = (mediaId: string) => [
   statement('DELETE FROM comments WHERE media_id = ?', mediaId),
   statement('DELETE FROM reactions WHERE media_id = ?', mediaId),
   statement('DELETE FROM media_views WHERE media_id = ?', mediaId),
+  statement("DELETE FROM hidden WHERE kind = 'media' AND target_id = ?", mediaId),
+  statement('DELETE FROM reports WHERE media_id = ?', mediaId),
 ];
 
 export function socialRoutes(app: Hono<AppEnv>, p: Platform, findMedia: FindMedia, canSee: CanSee) {

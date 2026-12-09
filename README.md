@@ -67,6 +67,22 @@ curl -X POST https://<host>/api/admin/owner-link -H 'x-admin-token: <token>'
 
 The link signs you back in as the existing owner. It works once and lasts a day.
 
+## Reports, and deleting an account
+
+Anyone in an album can report a photo or a comment, and hide a person from their own view. A reported comment goes to the album's parents. A reported photo goes to whoever runs the server, because the parents have already seen everything in their album; so does a comment said to be illegal. A report never says who sent it.
+
+With `ADMIN_TOKEN` set, read and settle the reports sent to the server:
+
+```sh
+curl https://<host>/api/admin/reports -H 'x-admin-token: <token>'
+curl https://<host>/api/admin/reports/<id>/file -H 'x-admin-token: <token>' -o reported
+curl -X POST https://<host>/api/admin/reports/<id> -H 'x-admin-token: <token>' -H 'content-type: application/json' -d '{"action":"remove"}'
+```
+
+`action` is `remove` (take the photo or comment down), `dismiss`, or `close-album` (delete the whole album). Each report shows only the one photo or comment it is about.
+
+People delete their own account in the app, or at `https://<host>/delete-account` with a passkey. They leave every album; what they wrote goes, and photos they added stay without their name. An album whose only parent deletes their account is deleted for everyone.
+
 ## Settings
 
 Environment variables for Node and Docker; `vars` in `wrangler.jsonc` on Cloudflare. All are optional.
@@ -76,9 +92,14 @@ Environment variables for Node and Docker; `vars` in `wrangler.jsonc` on Cloudfl
 | `SERVER_NAME` | `Reelatives` | Shown in invites and in the name of each passkey, so someone with passkeys for two servers can tell them apart. |
 | `PUBLIC_URL` | taken from each request | The server's address as phones reach it. Set it when the server is behind a proxy. Invite links and passkeys depend on it being right. |
 | `OPEN_SIGNUP` | `false` | `true` lets anyone create an account and an album. Leave off for a family's own server. |
-| `ADMIN_TOKEN` | none | Enables the owner-link command above. On Cloudflare, set it as a secret. |
+| `ADMIN_TOKEN` | none | Enables the owner-link command above, and reading the reports sent to the server. On Cloudflare, set it as a secret. |
 | `LINK_HOST` | the published app's link host | Host of the invite link page and the passkey domain. It has to match the host built into the app, so leave it alone unless you build the app yourself. |
 | `PUSH_URL` | Expo's push service | Where notifications are handed over for delivery to phones. They say only that there is something new and the album's name. Set to `off` to send none. |
+| `ALBUM_BYTES` | 5 GB when `OPEN_SIGNUP` is on, otherwise no limit | The most an album made by sign-up may hold, in bytes. When it is full, adding stops and nothing is deleted. Albums made by the server's owner are never limited. |
+| `SIGNUPS_PER_ADDRESS` | `10` | How many accounts one network address may start in a day. Counted only where the platform reports the address (Cloudflare). |
+| `SIGNUPS_PER_DAY` | `300` | How many accounts the whole server accepts in a day. A fuse against a flood. |
+| `REPORT_WEBHOOK` | none | A chat or notification webhook that is sent `{"text": "..."}` when a report arrives for the server. It says only that one is waiting. |
+| `TERMS_URL`, `PRIVACY_URL` | none | Shown to someone before they sign up. |
 | `APPLE_APP_ID`, `ANDROID_PACKAGE`, `ANDROID_CERT_SHA256`, `PASSKEY_EXTRA_ORIGINS` | the published app's values | Identity of the app, served in the files iOS and Android read to open invite links in the app. Only the link host's own server needs them. Never put the Android debug key's fingerprint here, because that key is public. |
 | `APP_STORE_URL`, `PLAY_STORE_URL` | none | Store pages the invite link page sends people to. Only the link host's own server needs them. |
 | `DATA_DIR`, `PORT` | `./data`, `8787` | Node and Docker only. |
@@ -110,10 +131,10 @@ npm install
 echo 'ADMIN_TOKEN=dev-admin-token' > .dev.vars
 npm run db:local     # creates the local D1 database
 npm run dev          # the Worker, at http://localhost:8787
-npm test             # in another terminal: 63 end-to-end checks
+npm test             # in another terminal: 69 end-to-end checks
 ```
 
-`npm test` drives a running server through the whole flow: owner set-up, an album with children and groups, named and unnamed invites, who can see whom, an interrupted upload, and a software passkey. Point it at any server with `node test/e2e.test.mjs <url> <admin-token>`. It passes against the Worker, the Node process and the Docker image.
+`npm test` drives a running server through the whole flow: owner set-up, an album with children and groups, named and unnamed invites, who can see whom, an interrupted upload, and a software passkey. `node test/open.test.mjs <url>` checks a server that anyone may sign up on; the file says how to start one. Point `npm test` at any server with `node test/e2e.test.mjs <url> <admin-token>`. It passes against the Worker, the Node process and the Docker image.
 
 `npm run typecheck` checks the shared code twice, once against each runtime's types.
 

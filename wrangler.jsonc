@@ -7,8 +7,8 @@
   // No resource IDs: wrangler creates the database and bucket on first deploy.
   "d1_databases": [{ "binding": "DB", "database_name": "reelatives", "migrations_dir": "migrations" }],
   "r2_buckets": [{ "binding": "MEDIA", "bucket_name": "reelatives-media" }],
-  // Daily housekeeping: expired links and abandoned uploads.
-  "triggers": { "crons": ["17 3 * * *"] },
+  // Hourly housekeeping: expired links, abandoned uploads, and the files of what has been deleted.
+  "triggers": { "crons": ["17 * * * *"] },
   "vars": {
     // Shown in invites and in the name of each passkey.
     "SERVER_NAME": "Reelatives",

@@ -818,6 +818,120 @@ await step('seen-by is recorded on opening, shown to parents and the uploader on
   await expectJson(await api(`/api/albums/${album.id}`, { method: 'PATCH', secret: owner.secret, body: { seenBy: true } }), 200);
   assert.deepEqual((await get(`/api/media/${photo.id}/seen`, owner.secret)).people, []);
 });
+// ---------- Reports, hiding, the storage figure, review links, deleting an account ----------
+const del = async (path, secret, status = 200) => expectJson(await api(path, { method: 'DELETE', secret }), status);
+const admin = (path, options = {}) => api(path, { ...options, headers: { 'x-admin-token': ADMIN_TOKEN } });
+await step('a parent is told how much the album holds; the owner\'s own album has no limit', async () => {
+  const detail = await get(`/api/albums/${album.id}`, owner.secret);
+  assert.ok(detail.storage.used > 0);
+  assert.equal(detail.storage.limit, null);
+  assert.equal((await get(`/api/albums/${album.id}`, june.secret)).storage, undefined);
+});
+const ann = await joinAs({ name: 'Cousin Ann' });
+const bob = await joinAs({ name: 'Uncle Bob' });
+await step('a reported photo goes to whoever runs the server, and vanishes for the reporter alone', async () => {
+  const photo = await addMedia(owner.secret, { audience: 'everyone' });
+  await post(`/api/media/${photo.id}/report`, owner.secret, { reason: 'other' }, 400);
+  await post(`/api/media/${photo.id}/report`, ann.secret, { reason: 'nonsense' }, 400);
+  await post(`/api/media/${photo.id}/report`, ann.secret, { reason: 'illegal', note: 'Please look' });
+  assert.equal(await sees(ann.secret, photo), false);
+  await get(`/api/media/${photo.id}`, ann.secret, 404);
+  assert.equal(await sees(bob.secret, photo), true);
+  assert.equal((await get(`/api/albums/${album.id}`, owner.secret)).reports, 0, 'parents are not sent photo reports');
+
+  await expectJson(await api('/api/admin/reports'), 403);
+  const { reports } = await expectJson(await admin('/api/admin/reports'), 200);
+  const report = reports.find((entry) => entry.note === 'Please look');
+  assert.deepEqual([report.kind, report.reason, report.albumName, report.mediaKind], ['media', 'illegal', 'Carter family', 'photo']);
+  assert.equal(JSON.stringify(report).includes(ann.memberId), false, 'the report does not say who sent it');
+  const file = await admin(report.file);
+  assert.deepEqual(Buffer.from(await file.arrayBuffer()), photo.bytes);
+  await expectJson(await admin(`/api/admin/reports/${report.id}`, { method: 'POST', body: { action: 'remove' } }), 200);
+  assert.equal(await sees(bob.secret, photo), false);
+  assert.ok(!(await expectJson(await admin('/api/admin/reports'), 200)).reports.some((entry) => entry.id === report.id));
+});
+await step('a reported comment goes to the parents, unnamed, and one of them settles it', async () => {
+  const photo = await addMedia(owner.secret, { audience: 'everyone' });
+  const comment = await post(`/api/media/${photo.id}/comments`, bob.secret, { body: 'Something unkind' });
+  await post(`/api/media/${photo.id}/comments/${comment.id}/report`, bob.secret, { reason: 'abusive' }, 400);
+  await post(`/api/media/${photo.id}/comments/${comment.id}/report`, ann.secret, { reason: 'abusive' });
+  assert.deepEqual((await get(`/api/media/${photo.id}/activity`, ann.secret)).comments, []);
+  assert.equal((await get(`/api/media/${photo.id}/activity`, bob.secret)).comments.length, 1);
+  assert.equal((await get(`/api/albums/${album.id}`, owner.secret)).reports, 1);
+  await get(`/api/albums/${album.id}/reports`, ann.secret, 403);
+  const { reports } = await get(`/api/albums/${album.id}/reports`, owner.secret);
+  assert.deepEqual([reports[0].reason, reports[0].comment.body, reports[0].comment.by], ['abusive', 'Something unkind', 'Uncle Bob']);
+  assert.equal(JSON.stringify(reports).includes('Cousin Ann'), false);
+  assert.ok(!(await expectJson(await admin('/api/admin/reports'), 200)).reports.some((entry) => entry.comment === 'Something unkind'), 'an unkind comment is the family\'s business');
+  await post(`/api/albums/${album.id}/reports/${reports[0].id}`, owner.secret, { action: 'remove' }, 200);
+  assert.deepEqual((await get(`/api/media/${photo.id}/activity`, bob.secret)).comments, []);
+  assert.equal((await get(`/api/albums/${album.id}`, owner.secret)).reports, 0);
+
+  // A comment said to be illegal, or one a parent wrote, reaches the server as well.
+  const second = await post(`/api/media/${photo.id}/comments`, owner.secret, { body: 'From a parent' });
+  await post(`/api/media/${photo.id}/comments/${second.id}/report`, ann.secret, { reason: 'unwanted' });
+  assert.ok((await expectJson(await admin('/api/admin/reports'), 200)).reports.some((entry) => entry.comment === 'From a parent'));
+  const again = (await get(`/api/albums/${album.id}/reports`, owner.secret)).reports[0];
+  await post(`/api/albums/${album.id}/reports/${again.id}`, owner.secret, { action: 'keep' }, 200);
+  assert.equal((await get(`/api/media/${photo.id}/activity`, bob.secret)).comments.length, 1);
+});
+await step('hiding someone removes their photos, comments and name for you alone, and can be undone', async () => {
+  const uploader = await joinAs({ name: 'Aunt Flo', canUpload: true });
+  const hers = await addMedia(uploader.secret);
+  await expectJson(await api(`/api/media/${hers.id}`, { method: 'PATCH', secret: owner.secret, body: { audience: 'everyone' } }), 200);
+  const photo = await addMedia(owner.secret, { audience: 'everyone' });
+  await post(`/api/media/${photo.id}/comments`, uploader.secret, { body: 'Hello from Flo' });
+  await post(`/api/albums/${album.id}/hidden`, ann.secret, { memberId: ann.memberId }, 400);
+  await post(`/api/albums/${album.id}/hidden`, ann.secret, { memberId: 'nobody' }, 404);
+  await post(`/api/albums/${album.id}/hidden`, ann.secret, { memberId: uploader.memberId });
+  assert.equal(await sees(ann.secret, hers), false);
+  assert.deepEqual((await get(`/api/media/${photo.id}/activity`, ann.secret)).comments, []);
+  assert.ok(!(await get(`/api/albums/${album.id}/members`, ann.secret)).members.some((member) => member.id === uploader.memberId));
+  assert.deepEqual((await get(`/api/albums/${album.id}/hidden`, ann.secret)).people.map((person) => person.name), ['Aunt Flo']);
+  assert.equal(await sees(bob.secret, hers), true);
+  assert.equal((await get(`/api/media/${photo.id}/activity`, bob.secret)).comments.length, 1);
+  await del(`/api/albums/${album.id}/hidden/${uploader.memberId}`, ann.secret);
+  assert.equal(await sees(ann.secret, hers), true);
+});
+await step('a review link lets in any number of guests until it is revoked', async () => {
+  await post(`/api/albums/${album.id}/review-link`, parent2.secret, undefined, 403);
+  assert.equal((await get(`/api/albums/${album.id}/review-link`, owner.secret)).exists, false);
+  const first = await post(`/api/albums/${album.id}/review-link`, owner.secret);
+  const { link } = await post(`/api/albums/${album.id}/review-link`, owner.secret);
+  await get(`/api/invites/${tokenOf(first.link)}`, undefined, 404);
+  const preview = await get(`/api/invites/${tokenOf(link)}`);
+  assert.deepEqual([preview.kind, preview.albumName, preview.returning], ['member', 'Carter family', false]);
+  const one = await post('/api/join', undefined, { token: tokenOf(link), name: 'Reviewer' });
+  const two = await post('/api/join', undefined, { token: tokenOf(link) });
+  assert.notEqual(one.accountId, two.accountId);
+  const detail = await get(`/api/albums/${album.id}`, one.secret);
+  assert.deepEqual([detail.me.name, detail.me.role, detail.me.guest], ['Reviewer', 'member', true]);
+  assert.equal((await get(`/api/albums/${album.id}`, june.secret)).me.guest, false);
+  assert.equal((await get(`/api/albums/${album.id}/review-link`, owner.secret)).guests, 2);
+  await del(`/api/albums/${album.id}/review-link`, owner.secret);
+  await post('/api/join', undefined, { token: tokenOf(link) }, 404);
+  await get('/api/me', one.secret, 401);
+});
+await step('deleting an account: a relative leaves and their photos stay; whoever runs the server cannot', async () => {
+  const leaver = await joinAs({ name: 'Leaving Lou', canUpload: true });
+  const hers = await addMedia(leaver.secret);
+  await expectJson(await api(`/api/media/${hers.id}`, { method: 'PATCH', secret: owner.secret, body: { audience: 'everyone' } }), 200);
+  const photo = await addMedia(owner.secret, { audience: 'everyone' });
+  await post(`/api/media/${photo.id}/comments`, leaver.secret, { body: 'Bye' });
+  const preview = await get('/api/account', leaver.secret);
+  assert.equal(preview.canDelete, true);
+  assert.deepEqual([preview.albums[0].name, preview.albums[0].deletesAlbum], ['Carter family', false]);
+  assert.deepEqual(await del('/api/account', leaver.secret), { deleted: true, albums: [] });
+  await get('/api/me', leaver.secret, 401);
+  const kept = await get(`/api/media/${hers.id}`, owner.secret);
+  assert.equal(kept.addedBy, null);
+  assert.deepEqual((await get(`/api/media/${photo.id}/activity`, owner.secret)).comments, []);
+  assert.ok(!(await get(`/api/albums/${album.id}/members`, owner.secret)).members.some((member) => member.id === leaver.memberId));
+
+  assert.equal((await get('/api/account', owner.secret)).canDelete, false);
+  await del('/api/account', owner.secret, 403);
+  assert.match(await (await api('/delete-account')).text(), /Delete your account/);
+});
 capture?.close();
 
 console.log(`\n${passed} checks passed.`);

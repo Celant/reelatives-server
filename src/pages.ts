@@ -34,7 +34,8 @@ function page(title: string, body: string): string {
   a.secondary { border: 1px solid var(--line); color: var(--ink); }
   .qr { display: block; width: 220px; max-width: 100%; margin: 8px auto 16px; background: #fff; border-radius: 12px; padding: 8px; }
   .qr svg { display: block; width: 100%; height: auto; }
-  [hidden] { display: none; }
+  ul { margin: 0 0 16px; padding-left: 20px; color: var(--muted); }
+  [hidden] { display: none !important; }
 </style>
 </head>
 <body>
@@ -157,6 +158,84 @@ function qrSvg(text: string): string {
   return code.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
 }
 
+/**
+ * Lets someone delete their account without the app, which the app stores require. They sign in
+ * with a passkey, are told what will go, and confirm. A passkey only works on the app's link
+ * host, so on any other server this page points people to the app instead. People who joined by
+ * invite have no passkey, and delete their account in the app.
+ */
+function deletePage(p: Platform): string {
+  return page(
+    'Delete your account',
+    `  <h1>Delete your account</h1>
+  <p id="say">Sign in with your passkey to see what will be deleted.</p>
+  <ul id="list" hidden></ul>
+  <a class="button primary" id="go" href="#">Sign in with a passkey</a>
+  <p style="margin-top:16px;font-size:15px">No passkey? Open the app, then Settings, then Delete my account.</p>
+<script>
+(function () {
+  var rpId = ${JSON.stringify(p.config.linkHost.split(':')[0])};
+  var say = document.getElementById('say'), go = document.getElementById('go'), list = document.getElementById('list');
+  var secret = null;
+  var b64 = function (buf) { var s = ''; new Uint8Array(buf).forEach(function (b) { s += String.fromCharCode(b); }); return btoa(s).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, ''); };
+  var bytes = function (text) { var bin = atob(text.replace(/-/g, '+').replace(/_/g, '/')); var out = new Uint8Array(bin.length); for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i); return out; };
+  var call = function (path, method, body) {
+    var headers = body ? { 'content-type': 'application/json' } : {};
+    if (secret) headers.authorization = 'Bearer ' + secret;
+    return fetch(path, { method: method, headers: headers, body: body ? JSON.stringify(body) : undefined }).then(function (res) {
+      return res.json().then(function (json) { if (!res.ok) throw new Error(json.error || 'Something went wrong.'); return json; });
+    });
+  };
+  var fail = function (error) { say.textContent = error && error.name === 'NotAllowedError' ? 'That was cancelled. Try again when you are ready.' : (error && error.message) || 'Something went wrong.'; };
+  if (location.hostname !== rpId || !window.PublicKeyCredential) {
+    say.textContent = 'To delete your account, open the app, then Settings, then Delete my account.';
+    go.hidden = true;
+    return;
+  }
+  var signIn = function () {
+    return call('/api/passkeys/login/options', 'POST', {}).then(function (options) {
+      return crypto.subtle.digest('SHA-256', new TextEncoder().encode(location.origin + '\\n' + options.nonce)).then(function (challenge) {
+        return navigator.credentials.get({ publicKey: {
+          challenge: challenge, rpId: options.publicKey.rpId, userVerification: 'required',
+          allowCredentials: options.publicKey.allowCredentials.map(function (c) { return { type: 'public-key', id: bytes(c.id) }; })
+        } });
+      }).then(function (cred) {
+        var r = cred.response;
+        return call('/api/passkeys/login/verify', 'POST', { challengeId: options.challengeId, deviceName: 'Web page', response: {
+          id: cred.id, rawId: b64(cred.rawId), type: cred.type, clientExtensionResults: {},
+          response: { clientDataJSON: b64(r.clientDataJSON), authenticatorData: b64(r.authenticatorData), signature: b64(r.signature), userHandle: r.userHandle ? b64(r.userHandle) : undefined }
+        } });
+      });
+    }).then(function (session) {
+      secret = session.secret;
+      return call('/api/account', 'GET');
+    }).then(function (account) {
+      if (!account.canDelete) { say.textContent = 'You run this server, so this account can’t be deleted here.'; go.hidden = true; return; }
+      say.textContent = 'This can’t be undone.';
+      list.hidden = false;
+      account.albums.forEach(function (album) {
+        var item = document.createElement('li');
+        item.textContent = album.deletesAlbum ? album.name + ' is deleted for everyone: ' + album.media + ' photos and videos, ' + album.people + ' people.' : 'You leave ' + album.name + '. Your comments are deleted. Photos you added stay.';
+        list.appendChild(item);
+      });
+      go.textContent = 'Delete my account';
+      go.style.background = '#b3372b';
+    });
+  };
+  go.addEventListener('click', function (event) {
+    event.preventDefault();
+    if (!secret) return void signIn().catch(fail);
+    if (!confirm('Delete your account? This can’t be undone.')) return;
+    call('/api/account', 'DELETE').then(function () {
+      say.textContent = 'Your account has been deleted.';
+      list.hidden = true; go.hidden = true;
+    }).catch(fail);
+  });
+})();
+</script>`,
+  );
+}
+
 export function pageRoutes(app: Hono<AppEnv>, p: Platform) {
   /** What the app reads to learn what it is talking to, before anyone signs in. */
   app.get('/.well-known/reelatives', (c) => {
@@ -169,6 +248,9 @@ export function pageRoutes(app: Hono<AppEnv>, p: Platform) {
       apiLevel: API_LEVEL,
       linkHost: p.config.linkHost,
       openSignup: p.config.openSignup,
+      albumBytes: p.config.albumBytes,
+      termsUrl: p.config.termsUrl || null,
+      privacyUrl: p.config.privacyUrl || null,
     });
   });
 
@@ -199,6 +281,7 @@ export function pageRoutes(app: Hono<AppEnv>, p: Platform) {
 
   app.get('/join', (c) => c.body(joinPage(p), 200, { ...PAGE_HEADERS, 'cache-control': 'public, max-age=300' }));
   app.get('/pickup', (c) => c.body(PICKUP_PAGE, 200, { ...PAGE_HEADERS, 'cache-control': 'no-store' }));
+  app.get('/delete-account', (c) => c.body(deletePage(p), 200, { ...PAGE_HEADERS, 'cache-control': 'no-store' }));
 
   /**
    * The server's front page. Until someone has claimed the server it shows the link that makes

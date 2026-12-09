@@ -1,11 +1,13 @@
 import { Hono } from 'hono';
 
+import { accountRoutes } from './account';
 import { albumRoutes } from './albums';
 import { authRoutes, requireAccount } from './auth';
 import { mediaRoutes } from './media';
 import { pageRoutes } from './pages';
 import { passkeyLoginRoutes, passkeyRegisterRoutes } from './passkeys';
 import type { Platform } from './platform';
+import { serverReportRoutes } from './reports';
 import { pushRoutes } from './push';
 import { uploadRoutes } from './uploads';
 import { type AppEnv, HttpError } from './util';
@@ -29,6 +31,7 @@ export function createApp(p: Platform): Hono<AppEnv> {
   pageRoutes(app, p);
   authRoutes(app, p);
   passkeyLoginRoutes(app, p);
+  serverReportRoutes(app, p);
 
   // Everything registered below needs a signed-in device.
   app.use('/api/*', async (c, next) => {
@@ -36,6 +39,7 @@ export function createApp(p: Platform): Hono<AppEnv> {
     await next();
   });
   albumRoutes(app, p);
+  accountRoutes(app, p);
   passkeyRegisterRoutes(app, p);
   pushRoutes(app, p);
   uploadRoutes(app, p);

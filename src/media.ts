@@ -63,14 +63,16 @@ async function visibleNames(p: Platform, viewer: MemberRow): Promise<Map<string,
 
 async function present(p: Platform, viewer: MemberRow, rows: MediaRow[]) {
   const names = await visibleNames(p, viewer);
-  // Who an item is shared with is only told to the person who chose it.
-  const mine = rows.filter((row) => row.member_id === viewer.id && row.audience === 'groups').map((row) => row.id);
+  // Who an item is shared with is for parents to know, and of its groups only the ones that parent is in.
+  const isAdmin = viewer.role === 'admin';
+  const own = isAdmin ? (await ownGroups(p, viewer.id)).map((group) => group.id) : [];
+  const mine = isAdmin ? rows.filter((row) => row.audience === 'groups').map((row) => row.id) : [];
   const groupsOf = new Map<string, string[]>();
   // D1 allows 100 bound values in one query.
   for (let start = 0; start < mine.length; start += 80) {
     const chunk = mine.slice(start, start + 80);
     const links = await p.db.all<{ media_id: string; group_id: string }>(`SELECT media_id, group_id FROM media_groups WHERE media_id IN (${chunk.map(() => '?').join(',')})`, ...chunk);
-    for (const link of links) groupsOf.set(link.media_id, [...(groupsOf.get(link.media_id) ?? []), link.group_id]);
+    for (const link of links) if (own.includes(link.group_id)) groupsOf.set(link.media_id, [...(groupsOf.get(link.media_id) ?? []), link.group_id]);
   }
   const social = await socialCounts(
     p,
@@ -90,11 +92,13 @@ async function present(p: Platform, viewer: MemberRow, rows: MediaRow[]) {
       addedAt: row.created_at,
       addedBy: row.member_id !== null && names.has(row.member_id) ? { id: row.member_id, name: names.get(row.member_id) ?? null } : null,
       mine: isMine,
-      canDelete: isMine || viewer.role === 'admin',
-      canEdit: isMine,
+      canDelete: isMine || isAdmin,
+      canEdit: isMine || isAdmin,
+      canEditCaption: isMine,
+      canChangeAudience: isAdmin,
       canComment: viewer.role === 'admin' || viewer.can_comment === 1,
       ...social.get(row.id)!,
-      ...(isMine ? { audience: row.audience, groupIds: groupsOf.get(row.id) ?? [] } : {}),
+      ...(isAdmin ? { audience: row.audience, groupIds: groupsOf.get(row.id) ?? [] } : {}),
       thumb: `/api/media/${row.id}/thumb`,
       file: `/api/media/${row.id}/file`,
     };
@@ -179,7 +183,8 @@ export function mediaRoutes(app: Hono<AppEnv>, p: Platform) {
     const takenAt = Math.min(wholeNumber(body.takenAt, 1, Number.MAX_SAFE_INTEGER) ?? now(), now() + DAY_MS);
     const caption = cleanText(body.caption, MAX_CAPTION) ?? '';
 
-    const { audience, groupIds } = await chosenAudience(p, member, body);
+    // What a relative adds goes to the parents, who decide who else sees it.
+    const { audience, groupIds } = member.role === 'admin' ? await chosenAudience(p, member, body) : { audience: 'admins' as Audience, groupIds: [] };
 
     const file = await finishedUpload(p, c, body.fileUploadId, kind, kind === 'video' ? ['video/'] : ['image/']);
     const thumb = await finishedUpload(p, c, body.thumbUploadId, 'thumbnail', ['image/']);
@@ -235,14 +240,16 @@ export function mediaRoutes(app: Hono<AppEnv>, p: Platform) {
   }
 
   /**
-   * The person who added something can reword its caption and change who it is shared with.
-   * Nobody else can, parents included. Narrowing who sees it hides it from the others at once;
+   * The person who added something can reword its caption. Who sees it is for parents: any
+   * parent who can see an item can share it more widely or less, which is how something a
+   * relative added reaches the rest of the family. Narrowing hides it from the others at once;
    * what they already wrote under it stays for those who still can.
    */
   app.patch('/api/media/:mediaId', async (c) => {
     const { row, viewer } = await requireMedia(p, c);
-    if (row.member_id !== viewer.id) throw new HttpError(403, 'You can only change what you added.');
     const body = await readJson<Record<string, unknown>>(c);
+    if (body.caption !== undefined && row.member_id !== viewer.id) throw new HttpError(403, 'You can only reword what you added.');
+    if (body.audience !== undefined && viewer.role !== 'admin') throw new HttpError(403, 'Only a parent can change who sees this.');
     const statements: Statement[] = [];
     if (body.caption !== undefined) {
       if (typeof body.caption !== 'string') throw new HttpError(400, 'caption must be text.');

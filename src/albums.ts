@@ -2,14 +2,12 @@ import type { Hono } from 'hono';
 
 import { mintInvite } from './auth';
 import { type Platform, type Statement, statement } from './platform';
-import { forgetMember } from './social';
+import { forgetMember, visiblePerson } from './social';
 import { type AppEnv, cleanText, type Ctx, HttpError, inviteLink, newId, now, readJson, sha256Hex } from './util';
 
 const MAX_CHILDREN = 20;
 const MAX_GROUPS = 20;
-
-/** 'everyone': relatives see everybody in the album. 'groups': only people they share a group with. */
-export type PeopleVisibility = 'everyone' | 'groups';
+const MAX_RULES = 50;
 
 export interface MemberRow {
   id: string;
@@ -22,19 +20,13 @@ export interface MemberRow {
   device_name: string | null;
   created_at: number;
   joined_at: number | null;
-  /** The album's setting for who relatives can see. Filled in by `requireMember`. */
-  people_visibility?: PeopleVisibility;
 }
 
 const me = (m: MemberRow) => ({ id: m.id, name: m.name, role: m.role, canUpload: m.can_upload === 1, canComment: m.can_comment === 1 });
 
 /** The caller's own membership of an album. An album they are not in looks the same as one that does not exist. */
 export async function requireMember(p: Platform, c: Ctx, albumId: string): Promise<MemberRow> {
-  const row = await p.db.first<MemberRow>(
-    'SELECT m.*, a.people_visibility FROM members m JOIN albums a ON a.id = m.album_id WHERE m.album_id = ? AND m.account_id = ?',
-    albumId,
-    c.var.account.id,
-  );
+  const row = await p.db.first<MemberRow>('SELECT * FROM members WHERE album_id = ? AND account_id = ?', albumId, c.var.account.id);
   if (!row) throw new HttpError(404, 'Album not found.');
   return row;
 }
@@ -85,7 +77,10 @@ function insertGroup(albumId: string, name: string, creatorId: string): { id: st
   };
 }
 
-/** Groups the member belongs to. Nobody, admins included, can see a group they are not in. */
+/**
+ * Groups the member belongs to. A group only decides who receives a photo, and only parents ever
+ * learn that groups exist. A parent cannot see a group they are not in.
+ */
 export async function ownGroups(p: Platform, memberId: string) {
   return p.db.all<{ id: string; name: string }>(
     'SELECT g.id, g.name FROM share_groups g JOIN group_members gm ON gm.group_id = g.id WHERE gm.member_id = ? ORDER BY g.created_at, g.rowid',
@@ -93,11 +88,36 @@ export async function ownGroups(p: Platform, memberId: string) {
   );
 }
 
-async function albumDetail(p: Platform, member: MemberRow) {
-  const album = await p.db.first<{ id: string; name: string; house_rules: string; people_visibility: PeopleVisibility }>(
-    'SELECT id, name, house_rules, people_visibility FROM albums WHERE id = ?',
-    member.album_id,
+/** Every keep-apart rule in an album, as the two lists of people it separates. */
+async function keepApartRules(p: Platform, albumId: string) {
+  const rows = await p.db.all<{ rule_id: string; side: number; member_id: string }>(
+    `SELECT s.rule_id, s.side, s.member_id FROM keep_apart_sides s JOIN keep_apart r ON r.id = s.rule_id
+     WHERE r.album_id = ? ORDER BY r.created_at, r.rowid, s.rowid`,
+    albumId,
   );
+  const rules = new Map<string, { id: string; a: string[]; b: string[] }>();
+  for (const row of rows) {
+    const rule = rules.get(row.rule_id) ?? { id: row.rule_id, a: [], b: [] };
+    (row.side === 0 ? rule.a : rule.b).push(row.member_id);
+    rules.set(row.rule_id, rule);
+  }
+  return [...rules.values()];
+}
+
+/** Takes someone out of every keep-apart rule, and drops any rule left with an empty side. */
+export const forgetKeepApart = (memberId: string, albumId: string): Statement[] => [
+  statement('DELETE FROM keep_apart_sides WHERE member_id = ?', memberId),
+  statement(
+    `DELETE FROM keep_apart_sides WHERE rule_id IN (
+       SELECT r.id FROM keep_apart r WHERE r.album_id = ?
+         AND (SELECT COUNT(DISTINCT side) FROM keep_apart_sides s WHERE s.rule_id = r.id) < 2)`,
+    albumId,
+  ),
+  statement('DELETE FROM keep_apart WHERE album_id = ? AND id NOT IN (SELECT rule_id FROM keep_apart_sides)', albumId),
+];
+
+async function albumDetail(p: Platform, member: MemberRow) {
+  const album = await p.db.first<{ id: string; name: string; house_rules: string }>('SELECT id, name, house_rules FROM albums WHERE id = ?', member.album_id);
   if (!album) throw new HttpError(404, 'Album not found.');
   const children = await p.db.all<{ id: string; nickname: string; birthday: string | null; due_date: string | null }>(
     'SELECT id, nickname, birthday, due_date FROM children WHERE album_id = ? ORDER BY created_at, rowid',
@@ -108,9 +128,9 @@ async function albumDetail(p: Platform, member: MemberRow) {
     name: album.name,
     houseRules: album.house_rules,
     children: children.map((child) => ({ id: child.id, nickname: child.nickname, birthday: child.birthday, dueDate: child.due_date })),
-    groups: await ownGroups(p, member.id),
-    // Only parents are told the setting: a relative must not be able to tell that they are restricted.
-    ...(member.role === 'admin' ? { peopleVisibility: album.people_visibility } : {}),
+    // Groups and keep-apart rules are for parents. A relative is told nothing of either.
+    groups: member.role === 'admin' ? await ownGroups(p, member.id) : [],
+    ...(member.role === 'admin' ? { keepApart: await keepApartRules(p, album.id) } : {}),
     me: me(member),
   };
 }
@@ -140,7 +160,7 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
   app.post('/api/albums', async (c) => {
     const account = c.var.account;
     if (!account.isOwner && !p.config.openSignup) throw new HttpError(403, 'Only the person who runs this server can create an album.');
-    const body = await readJson<{ name?: unknown; myName?: unknown; houseRules?: unknown; children?: unknown; groups?: unknown; peopleVisibility?: unknown }>(c);
+    const body = await readJson<{ name?: unknown; myName?: unknown; houseRules?: unknown; children?: unknown; groups?: unknown }>(c);
     const name = cleanText(body.name, 60);
     const myName = cleanText(body.myName, 40);
     if (!name) throw new HttpError(400, 'The album needs a name.');
@@ -154,14 +174,7 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
     const albumId = newId();
     const memberId = newId();
     await p.db.batch([
-      statement(
-        'INSERT INTO albums (id, name, house_rules, people_visibility, created_at) VALUES (?, ?, ?, ?, ?)',
-        albumId,
-        name,
-        cleanText(body.houseRules, 1000) ?? '',
-        body.peopleVisibility === 'groups' ? 'groups' : 'everyone',
-        now(),
-      ),
+      statement('INSERT INTO albums (id, name, house_rules, created_at) VALUES (?, ?, ?, ?)', albumId, name, cleanText(body.houseRules, 1000) ?? '', now()),
       statement(
         "INSERT INTO members (id, album_id, account_id, name, role, can_upload, can_comment, created_at, joined_at) VALUES (?, ?, ?, ?, 'admin', 1, 1, ?, ?)",
         memberId,
@@ -181,15 +194,11 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
 
   app.patch('/api/albums/:albumId', async (c) => {
     const admin = await requireAdmin(p, c, c.req.param('albumId'));
-    const body = await readJson<{ name?: unknown; houseRules?: unknown; peopleVisibility?: unknown }>(c);
+    const body = await readJson<{ name?: unknown; houseRules?: unknown }>(c);
     const name = cleanText(body.name, 60);
     if (body.name !== undefined && !name) throw new HttpError(400, 'The album needs a name.');
     if (name) await p.db.run('UPDATE albums SET name = ? WHERE id = ?', name, admin.album_id);
     if (typeof body.houseRules === 'string') await p.db.run('UPDATE albums SET house_rules = ? WHERE id = ?', body.houseRules.trim().slice(0, 1000), admin.album_id);
-    if (body.peopleVisibility !== undefined) {
-      if (body.peopleVisibility !== 'everyone' && body.peopleVisibility !== 'groups') throw new HttpError(400, 'peopleVisibility must be everyone or groups.');
-      await p.db.run('UPDATE albums SET people_visibility = ? WHERE id = ?', body.peopleVisibility, admin.album_id);
-    }
     return c.json(await albumDetail(p, admin));
   });
 
@@ -233,24 +242,26 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
   });
 
   /**
-   * The people rule. Admins see everyone and are seen by everyone, because they manage the list.
-   * Relatives see everyone too unless the album keeps them to their own groups, and then they see
-   * only people they share a group with. Group membership is only ever reported
-   * for groups the caller is in, so a group they are outside of leaves no trace.
+   * The people rule: everyone sees everyone, except the people a parent has chosen to keep them
+   * apart from. Parents see everyone and are seen by everyone, because they manage the list.
+   * Groups are reported to parents only, and only the groups that parent is in.
    */
   app.get('/api/albums/:albumId/members', async (c) => {
     const viewer = await requireMember(p, c, c.req.param('albumId'));
     const isAdmin = viewer.role === 'admin';
     const rows = await p.db.all<MemberRow>('SELECT * FROM members WHERE album_id = ? ORDER BY created_at, rowid', viewer.album_id);
-    const shared = await p.db.all<{ member_id: string; group_id: string }>(
-      'SELECT member_id, group_id FROM group_members WHERE group_id IN (SELECT group_id FROM group_members WHERE member_id = ?)',
-      viewer.id,
-    );
     const groupsOf = new Map<string, string[]>();
-    for (const row of shared) groupsOf.set(row.member_id, [...(groupsOf.get(row.member_id) ?? []), row.group_id]);
+    if (isAdmin) {
+      const shared = await p.db.all<{ member_id: string; group_id: string }>(
+        'SELECT member_id, group_id FROM group_members WHERE group_id IN (SELECT group_id FROM group_members WHERE member_id = ?)',
+        viewer.id,
+      );
+      for (const row of shared) groupsOf.set(row.member_id, [...(groupsOf.get(row.member_id) ?? []), row.group_id]);
+    }
+    const hidden = new Set(isAdmin ? [] : (await p.db.all<{ id: string }>(`SELECT id FROM members m WHERE m.album_id = ? AND NOT ${visiblePerson(viewer, 'm.id').sql}`, viewer.album_id, ...visiblePerson(viewer, 'm.id').params)).map((row) => row.id));
 
     const members = rows
-      .filter((m) => isAdmin || (m.joined_at !== null && (viewer.people_visibility === 'everyone' || m.role === 'admin' || m.id === viewer.id || groupsOf.has(m.id))))
+      .filter((m) => isAdmin || (m.joined_at !== null && !hidden.has(m.id)))
       .map((m) => ({
         id: m.id,
         name: m.name,
@@ -321,6 +332,39 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
   });
 
   /**
+   * Keeps two sets of relatives from seeing each other, anywhere a person can appear. Parents
+   * are never part of a rule: they see everyone and everyone sees them.
+   */
+  app.post('/api/albums/:albumId/keep-apart', async (c) => {
+    const admin = await requireAdmin(p, c, c.req.param('albumId'));
+    const body = await readJson<{ a?: unknown; b?: unknown }>(c);
+    const relatives = new Set((await p.db.all<{ id: string }>("SELECT id FROM members WHERE album_id = ? AND role = 'member'", admin.album_id)).map((row) => row.id));
+    const side = (value: unknown) => [...new Set(Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : [])];
+    const a = side(body.a);
+    const b = side(body.b);
+    if (a.length === 0 || b.length === 0) throw new HttpError(400, 'Choose at least one person on each side.');
+    if ([...a, ...b].some((id) => !relatives.has(id))) throw new HttpError(400, 'Only relatives in this album can be kept apart.');
+    if (a.some((id) => b.includes(id))) throw new HttpError(400, 'Someone cannot be on both sides.');
+    const count = await p.db.first<{ n: number }>('SELECT COUNT(*) AS n FROM keep_apart WHERE album_id = ?', admin.album_id);
+    if ((count?.n ?? 0) >= MAX_RULES) throw new HttpError(400, `An album can have up to ${MAX_RULES} of these.`);
+    const id = newId();
+    await p.db.batch([
+      statement('INSERT INTO keep_apart (id, album_id, created_at) VALUES (?, ?, ?)', id, admin.album_id, now()),
+      ...a.map((memberId) => statement('INSERT INTO keep_apart_sides (rule_id, side, member_id) VALUES (?, 0, ?)', id, memberId)),
+      ...b.map((memberId) => statement('INSERT INTO keep_apart_sides (rule_id, side, member_id) VALUES (?, 1, ?)', id, memberId)),
+    ]);
+    return c.json(await albumDetail(p, admin), 201);
+  });
+
+  app.delete('/api/albums/:albumId/keep-apart/:ruleId', async (c) => {
+    const admin = await requireAdmin(p, c, c.req.param('albumId'));
+    const rule = await p.db.first('SELECT 1 FROM keep_apart WHERE id = ? AND album_id = ?', c.req.param('ruleId'), admin.album_id);
+    if (!rule) throw new HttpError(404, 'Not found.');
+    await p.db.batch([statement('DELETE FROM keep_apart_sides WHERE rule_id = ?', c.req.param('ruleId')), statement('DELETE FROM keep_apart WHERE id = ?', c.req.param('ruleId'))]);
+    return c.json(await albumDetail(p, admin));
+  });
+
+  /**
    * A fresh link for someone already in the list: the same invite again if they have not joined,
    * or a way back in on a new phone if they have.
    */
@@ -349,6 +393,7 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
       statement('UPDATE members SET invited_by = NULL WHERE invited_by = ?', member.id),
       statement('DELETE FROM invites WHERE member_id = ?', member.id),
       statement('DELETE FROM group_members WHERE member_id = ?', member.id),
+      ...forgetKeepApart(member.id, admin.album_id),
       // What they added stays in the album, without their name on it.
       statement('UPDATE media SET member_id = NULL WHERE member_id = ?', member.id),
       ...forgetMember(member.id),

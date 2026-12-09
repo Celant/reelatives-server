@@ -103,13 +103,11 @@ await step('creating an album sets up its children and groups in one go', async 
     houseRules: 'Please don’t post these photos anywhere else.',
     children: [{ nickname: 'Mia', birthday: '2024-09-04' }, { nickname: 'Baby', dueDate: '2027-03' }],
     groups: ['Mum’s side', 'Dad’s side'],
-    // Most of what follows is about relatives who are kept to their own groups.
-    peopleVisibility: 'groups',
   });
   assert.deepEqual(album.children.map((child) => [child.nickname, child.birthday, child.dueDate]), [['Mia', '2024-09-04', null], ['Baby', null, '2027-03']]);
   // There is no built-in group: "everyone" is who a photo is shared with, not something people belong to.
   assert.deepEqual(album.groups.map((group) => group.name), ['Mum’s side', 'Dad’s side']);
-  assert.equal(album.peopleVisibility, 'groups');
+  assert.deepEqual(album.keepApart, []);
   assert.deepEqual([album.me.name, album.me.role, album.me.canUpload], ['Robin', 'admin', true]);
   const me = await get('/api/me', owner.secret);
   assert.ok(me.albums.some((entry) => entry.id === album.id && entry.name === 'Carter family'));
@@ -167,44 +165,52 @@ await step('a parent sees every member and the state of each invite', async () =
 
 // ---------- Who sees whom ----------
 const names = async (secret) => (await get(`/api/albums/${album.id}/members`, secret)).members.map((member) => member.name).sort();
-const setVisibility = async (peopleVisibility) => expectJson(await api(`/api/albums/${album.id}`, { method: 'PATCH', secret: owner.secret, body: { peopleVisibility } }), 200);
+const keepApart = async (a, b, as = owner.secret, status = 201) => post(`/api/albums/${album.id}/keep-apart`, as, { a: a.map((person) => person.memberId), b: b.map((person) => person.memberId) }, status);
 let alex, sam;
-await step('kept to their groups, members see only the people they share one with, plus the parents', async () => {
+await step('everyone sees everyone, and only parents know that groups exist', async () => {
   alex = await joinAs({ name: 'Alex' });
   sam = await joinAs({ name: 'Cousin Sam', groupIds: [groupId('Mum’s side')] });
-  assert.deepEqual(await names(june.secret), ['Cousin Sam', 'Grandma June', 'Robin']);
-  assert.deepEqual(await names(pete.secret), ['Grandad Pete', 'Robin']);
-  // Someone in no group sees the parents and nobody else.
-  assert.deepEqual(await names(alex.secret), ['Alex', 'Robin']);
-  assert.equal((await names(owner.secret)).length, 5);
+  const all = ['Alex', 'Cousin Sam', 'Grandad Pete', 'Grandma June', 'Robin'];
+  for (const person of [june, pete, alex, sam, owner]) assert.deepEqual(await names(person.secret), all);
 
+  // June and Sam are both in Mum's side, and neither is told so, nor that groups exist.
   const seenByJune = await get(`/api/albums/${album.id}/members`, june.secret);
-  assert.deepEqual(seenByJune.members.find((member) => member.id === sam.memberId).groupIds, [groupId('Mum’s side')]);
+  assert.ok(seenByJune.members.every((member) => member.groupIds.length === 0));
   assert.equal(seenByJune.members[0].deviceName, undefined);
   const detail = await get(`/api/albums/${album.id}`, june.secret);
-  assert.deepEqual(detail.groups.map((group) => group.name), ['Mum’s side']);
-  // A relative is not told the setting, so cannot tell that anything is being held back.
-  assert.equal(detail.peopleVisibility, undefined);
+  assert.deepEqual([detail.groups, detail.keepApart], [[], undefined]);
+  const seenByOwner = await get(`/api/albums/${album.id}/members`, owner.secret);
+  assert.deepEqual(seenByOwner.members.find((member) => member.id === sam.memberId).groupIds, [groupId('Mum’s side')]);
 });
-await step('an album that does not keep people apart shows every relative to every other', async () => {
-  assert.equal((await setVisibility('everyone')).peopleVisibility, 'everyone');
-  assert.deepEqual(await names(alex.secret), ['Alex', 'Cousin Sam', 'Grandad Pete', 'Grandma June', 'Robin']);
-  assert.deepEqual(await names(june.secret), ['Alex', 'Cousin Sam', 'Grandad Pete', 'Grandma June', 'Robin']);
-  // Groups stay private all the same: June learns nothing of Dad's side.
-  const seenByJune = await get(`/api/albums/${album.id}/members`, june.secret);
-  assert.deepEqual(seenByJune.members.find((member) => member.id === pete.memberId).groupIds, []);
-  await expectJson(await api(`/api/albums/${album.id}`, { method: 'PATCH', secret: owner.secret, body: { peopleVisibility: 'nobody' } }), 400);
-  await expectJson(await api(`/api/albums/${album.id}`, { method: 'PATCH', secret: june.secret, body: { peopleVisibility: 'groups' } }), 403);
-  await setVisibility('groups');
-  assert.deepEqual(await names(alex.secret), ['Alex', 'Robin']);
+await step('a parent keeps people apart, and neither side can tell', async () => {
+  const detail = await keepApart([june], [pete, alex]);
+  assert.deepEqual(detail.keepApart.map((rule) => [rule.a, rule.b]), [[[june.memberId], [pete.memberId, alex.memberId]]]);
+  assert.deepEqual(await names(june.secret), ['Cousin Sam', 'Grandma June', 'Robin']);
+  assert.deepEqual(await names(pete.secret), ['Alex', 'Cousin Sam', 'Grandad Pete', 'Robin']);
+  assert.deepEqual(await names(alex.secret), ['Alex', 'Cousin Sam', 'Grandad Pete', 'Robin']);
+  assert.deepEqual(await names(sam.secret), ['Alex', 'Cousin Sam', 'Grandad Pete', 'Grandma June', 'Robin']);
+  assert.equal((await get(`/api/albums/${album.id}`, june.secret)).keepApart, undefined);
+
+  // Parents are never kept apart from anyone; a rule needs two different, non-empty sides.
+  await post(`/api/albums/${album.id}/keep-apart`, owner.secret, { a: [album.me.id], b: [june.memberId] }, 400);
+  await keepApart([june], [june], owner.secret, 400);
+  await keepApart([june], [], owner.secret, 400);
+  await keepApart([sam], [alex], june.secret, 403);
+
+  const rule = detail.keepApart[0].id;
+  await expectJson(await api(`/api/albums/${album.id}/keep-apart/${rule}`, { method: 'DELETE', secret: june.secret }), 403);
+  const after = await expectJson(await api(`/api/albums/${album.id}/keep-apart/${rule}`, { method: 'DELETE', secret: owner.secret }), 200);
+  assert.deepEqual(after.keepApart, []);
+  assert.equal((await names(june.secret)).length, 5);
+  await keepApart([june], [pete]);
 });
 await step('a parent moves someone between the groups the parent is in', async () => {
   const setGroups = async (as, memberId, groupIds, status = 200) => expectJson(await api(`/api/albums/${album.id}/members/${memberId}/groups`, { method: 'PUT', secret: as, body: { groupIds } }), status);
+  const groupsOf = async (person) => (await get(`/api/albums/${album.id}/members`, owner.secret)).members.find((member) => member.id === person.memberId).groupIds;
   await setGroups(owner.secret, alex.memberId, [groupId('Mum’s side'), groupId('Dad’s side')]);
-  assert.deepEqual(await names(alex.secret), ['Alex', 'Cousin Sam', 'Grandad Pete', 'Grandma June', 'Robin']);
-  assert.deepEqual(await names(pete.secret), ['Alex', 'Grandad Pete', 'Robin']);
+  assert.deepEqual((await groupsOf(alex)).sort(), [groupId('Mum’s side'), groupId('Dad’s side')].sort());
   await setGroups(owner.secret, alex.memberId, []);
-  assert.deepEqual(await names(alex.secret), ['Alex', 'Robin']);
+  assert.deepEqual(await groupsOf(alex), []);
   await setGroups(june.secret, alex.memberId, [groupId('Mum’s side')], 403);
   await setGroups(owner.secret, alex.memberId, ['no-such-group'], 400);
   await setGroups(owner.secret, 'no-such-member', [], 404);
@@ -212,7 +218,6 @@ await step('a parent moves someone between the groups the parent is in', async (
 await step('only parents can invite, and an album is invisible from outside', async () => {
   await post(`/api/albums/${album.id}/invites`, june.secret, { name: 'X' }, 403);
   const other = await post('/api/albums', owner.secret, { name: 'Second album', myName: 'Robin', groups: ['Elsewhere'] });
-  assert.equal(other.peopleVisibility, 'everyone');
   await get(`/api/albums/${other.id}`, june.secret, 404);
   await get(`/api/albums/${other.id}/members`, june.secret, 404);
   await post(`/api/albums/${album.id}/invites`, owner.secret, { name: 'X', groupIds: [other.groups[0].id] }, 400);
@@ -236,6 +241,8 @@ await step('one parent cannot mint a sign-in link for another', async () => {
 await step('removing a member signs their devices out', async () => {
   await expectJson(await api(`/api/albums/${album.id}/members/${pete.memberId}`, { method: 'DELETE', secret: owner.secret }), 200);
   await get('/api/me', pete.secret, 401);
+  // The rule that kept him and June apart has nobody left on one side, so it goes too.
+  assert.deepEqual((await get(`/api/albums/${album.id}`, owner.secret)).keepApart, []);
 });
 await step('signing out ends that device and leaves the others signed in', async () => {
   const { link } = await expectJson(await api('/api/admin/owner-link', { method: 'POST', headers: { 'x-admin-token': ADMIN_TOKEN } }), 201);
@@ -302,7 +309,8 @@ await step('a file can only be fetched by whoever uploaded it, until albums hold
 
 // ---------- Photos, and who sees them ----------
 // A fixture family with awkward overlaps. Robin (the owner) is in every group. The second parent
-// is in no group at all: being a parent must not open one.
+// is in no group at all: being a parent must not open one. Mum's side and Dad's side are kept
+// apart, and the family friend from both.
 const smallUpload = async (as, contentType) => {
   const bytes = randomBytes(2048);
   const created = await post('/api/uploads', as, { size: bytes.length, contentType });
@@ -326,6 +334,8 @@ const mum = await joinAs({ name: 'Nana Mum', groupIds: [groupId('Mum’s side')]
 const dad = await joinAs({ name: 'Grandpa Dad', groupIds: [groupId('Dad’s side')] });
 const friend = await joinAs({ name: 'Family friend', canUpload: true });
 const everyone = { owner, parent2, mum, dad, friend };
+await keepApart([mum, june], [dad, friend]);
+await keepApart([dad], [friend]);
 let forAll, forMums, forParents, fromMum;
 
 await step('adding a photo needs permission, finished uploads, and files of the right kind', async () => {
@@ -368,18 +378,32 @@ await step('a photo for parents only reaches the parents', async () => {
   forParents = await addMedia(owner.secret, { audience: 'admins', takenAt: Date.UTC(2026, 10, 4) });
   assert.deepEqual(await whoSees(forParents, everyone), { owner: true, parent2: true, mum: false, dad: false, friend: false });
 });
-await step('a member shares only with groups they are in, and always sees what they added', async () => {
-  await addMedia(mum.secret, { audience: 'groups', groupIds: [groupId('Dad’s side')] }, 400);
-  await addMedia(mum.secret, { audience: 'groups', groupIds: [] }, 400);
-  fromMum = await addMedia(mum.secret, { audience: 'admins', takenAt: Date.UTC(2026, 10, 5) });
+const change = async (as, item, body, status = 200) => expectJson(await api(`/api/media/${item.id}`, { method: 'PATCH', secret: as, body }), status);
+await step('what a relative adds goes to the parents, until a parent shares it', async () => {
+  // Whatever a relative asks for, it starts with the parents alone.
+  fromMum = await addMedia(mum.secret, { audience: 'everyone', takenAt: Date.UTC(2026, 10, 5) });
+  assert.deepEqual([fromMum.audience, fromMum.canChangeAudience, fromMum.canEditCaption], [undefined, false, true]);
   assert.deepEqual(await whoSees(fromMum, everyone), { owner: true, parent2: true, mum: true, dad: false, friend: false });
+  const held = await addMedia(mum.secret, { audience: 'groups', groupIds: [groupId('Mum’s side')] });
+  assert.equal(await sees(june.secret, held), false);
+  await change(mum.secret, held, { audience: 'everyone' }, 403);
+
+  // Either parent can pass it on, to everyone or to a group that parent is in.
+  const seenByParent = (await timeline(parent2.secret)).items.find((entry) => entry.id === held.id);
+  assert.deepEqual([seenByParent.audience, seenByParent.canChangeAudience, seenByParent.canEditCaption], ['admins', true, false]);
+  await change(parent2.secret, held, { caption: 'Not mine to reword' }, 403);
+  await change(parent2.secret, held, { audience: 'everyone' });
+  assert.deepEqual(await whoSees(held, everyone), { owner: true, parent2: true, mum: true, dad: true, friend: true });
+  await change(owner.secret, held, { audience: 'groups', groupIds: [groupId('Mum’s side')] });
+  assert.deepEqual(await whoSees(held, { ...everyone, june }), { owner: true, parent2: false, mum: true, dad: false, friend: false, june: true });
 });
 await step('a photo carries a name only for people who can see that person', async () => {
   const shared = await addMedia(mum.secret, { takenAt: Date.UTC(2026, 10, 6) });
+  await change(owner.secret, shared, { audience: 'everyone' });
   const by = async (as) => (await timeline(as)).items.find((entry) => entry.id === shared.id).addedBy;
   assert.equal((await by(june.secret)).name, 'Nana Mum');
   assert.equal((await by(owner.secret)).name, 'Nana Mum');
-  // The friend can see the photo but shares no group with the person who added it.
+  // The friend and Dad can see the photo, but are kept apart from the person who added it.
   assert.equal(await by(friend.secret), null);
   assert.equal(await by(dad.secret), null);
 });
@@ -412,8 +436,7 @@ await step('a video keeps its length', async () => {
   const part = await api(video.file, { secret: friend.secret, headers: { range: 'bytes=0-99' } });
   assert.deepEqual([part.status, part.headers.get('content-type'), (await part.arrayBuffer()).byteLength], [206, 'video/mp4', 100]);
 });
-await step('whoever added a photo can reword it and change who sees it; nobody else can', async () => {
-  const change = async (as, item, body, status = 200) => expectJson(await api(`/api/media/${item.id}`, { method: 'PATCH', secret: as, body }), status);
+await step('whoever added a photo can reword it; a parent who can see it changes who sees it', async () => {
   const item = await addMedia(owner.secret, { caption: 'Before', audience: 'groups', groupIds: [groupId('Mum’s side')] });
   assert.equal(item.canEdit, true);
   assert.equal((await timeline(mum.secret)).items.find((entry) => entry.id === item.id).canEdit, false);
@@ -438,9 +461,8 @@ await step('whoever added a photo can reword it and change who sees it; nobody e
   await change(owner.secret, item, {}, 400);
   await change(owner.secret, item, { audience: 'groups', groupIds: [] }, 400);
   await change(owner.secret, item, { audience: 'nobody' }, 400);
-  // A group you are not in cannot be chosen.
-  const friends = await addMedia(friend.secret);
-  await change(friend.secret, friends, { audience: 'groups', groupIds: [groupId('Mum’s side')] }, 400);
+  // A group you are not in cannot be chosen: the second parent is in none.
+  await change(parent2.secret, item, { audience: 'groups', groupIds: [groupId('Mum’s side')] }, 400);
 });
 
 // ---------- Comments and reactions, and who sees them ----------
@@ -488,15 +510,6 @@ await step('the counts on the timeline add up for each person', async () => {
   for (const person of [owner, mum, dad, friend]) {
     assert.equal((await counts(person.secret, forAll))[0], (await bodies(person.secret, forAll)).length);
   }
-});
-await step('shared with everyone, a photo still shows each person only the people they may see', async () => {
-  // The same photo, the same comments: who reads which depends only on the album's setting.
-  await setVisibility('everyone');
-  assert.equal((await bodies(mum.secret, forAll)).length, (await bodies(owner.secret, forAll)).length);
-  assert.equal((await timeline(mum.secret)).items.find((entry) => entry.id === forAll.id).comments, 6);
-  await setVisibility('groups');
-  assert.deepEqual(await bodies(mum.secret, forAll), ['Lovely!', 'Thank you all']);
-  assert.deepEqual(await counts(mum.secret, forAll), [2, 0, null]);
 });
 await step('commenting needs permission and something to say; a hidden photo has no comments', async () => {
   const quiet = await joinAs({ name: 'Quiet cousin', canComment: false });

@@ -173,9 +173,9 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
        WHERE m.account_id = ? ORDER BY a.created_at, a.rowid`,
       account.id,
     );
-    const passkey = await p.db.first('SELECT 1 FROM passkeys WHERE account_id = ? LIMIT 1', account.id);
+    const passkeys = (await p.db.first<{ n: number }>('SELECT COUNT(*) AS n FROM passkeys WHERE account_id = ?', account.id))?.n ?? 0;
     return c.json({
-      account: { id: account.id, isOwner: account.isOwner, hasPasskey: passkey !== null, canCreateAlbums: account.isOwner || p.config.openSignup },
+      account: { id: account.id, isOwner: account.isOwner, hasPasskey: passkeys > 0, passkeys, canCreateAlbums: account.isOwner || p.config.openSignup },
       albums: albums.map((row) => ({ id: row.album_id, name: row.album_name, me: me(row) })),
     });
   });

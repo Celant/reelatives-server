@@ -4,7 +4,7 @@ import type { Hono } from 'hono';
 
 import { createSession } from './auth';
 import type { Platform } from './platform';
-import { type AppEnv, base64url, type Ctx, fromBase64url, HttpError, newId, now, randomToken, readJson, serverOrigin, sha256 } from './util';
+import { type AppEnv, base64url, cleanText, type Ctx, fromBase64url, HttpError, newId, now, randomToken, readJson, serverOrigin, sha256 } from './util';
 
 /*
  * Passkeys when the server's own domain cannot be the passkey domain.
@@ -27,6 +27,8 @@ import { type AppEnv, base64url, type Ctx, fromBase64url, HttpError, newId, now,
 const CHALLENGE_LIFETIME_MS = 5 * 60 * 1000;
 /** Passkeys are for the people who run albums getting back in, so a server holds a handful. */
 const MAX_LISTED_PASSKEYS = 64;
+/** One person keeps a few: a phone, a tablet, a security key. */
+const MAX_PASSKEYS_EACH = 10;
 
 function passkeyDomain(p: Platform): { rpId: string; origins: string[] } {
   const rpId = p.config.linkHost.split(':')[0];
@@ -95,16 +97,34 @@ export function passkeyLoginRoutes(app: Hono<AppEnv>, p: Platform) {
     });
     if (!result.verified) throw new HttpError(401, 'Passkey sign-in failed.');
 
-    await p.db.run('UPDATE passkeys SET counter = ? WHERE credential_id = ?', result.authenticationInfo.newCounter, passkey.credential_id);
+    await p.db.run('UPDATE passkeys SET counter = ?, last_used_at = ? WHERE credential_id = ?', result.authenticationInfo.newCounter, now(), passkey.credential_id);
     return c.json({ accountId: passkey.account_id, secret: await createSession(p, passkey.account_id, body.deviceName), albumId: null }, 201);
   });
 }
 
 /** Routes for a signed-in device adding a passkey to its account. */
 export function passkeyRegisterRoutes(app: Hono<AppEnv>, p: Platform) {
+  /** A person's own passkeys, newest first. The id is only ever of use to its owner, for removing it. */
+  app.get('/api/passkeys', async (c) => {
+    const rows = await p.db.all<{ credential_id: string; name: string | null; created_at: number; last_used_at: number | null }>(
+      'SELECT credential_id, name, created_at, last_used_at FROM passkeys WHERE account_id = ? ORDER BY created_at DESC',
+      c.var.account.id,
+    );
+    return c.json({ passkeys: rows.map((row) => ({ id: row.credential_id, name: row.name, createdAt: row.created_at, lastUsedAt: row.last_used_at })) });
+  });
+
+  /** Stops a passkey signing in here. The phone's password manager still holds its copy, which is now useless. */
+  app.delete('/api/passkeys/:id', async (c) => {
+    const removed = await p.db.first('SELECT 1 FROM passkeys WHERE credential_id = ? AND account_id = ?', c.req.param('id'), c.var.account.id);
+    if (!removed) throw new HttpError(404, 'No such passkey.');
+    await p.db.run('DELETE FROM passkeys WHERE credential_id = ? AND account_id = ?', c.req.param('id'), c.var.account.id);
+    return c.json({ removed: true });
+  });
+
   app.post('/api/passkeys/register/options', async (c) => {
     const account = c.var.account;
     const existing = await p.db.all<{ credential_id: string }>('SELECT credential_id FROM passkeys WHERE account_id = ?', account.id);
+    if (existing.length >= MAX_PASSKEYS_EACH) throw new HttpError(400, `You can keep up to ${MAX_PASSKEYS_EACH} passkeys. Remove one first.`);
     const membership = await p.db.first<{ name: string | null }>('SELECT name FROM members WHERE account_id = ? ORDER BY created_at LIMIT 1', account.id);
     const displayName = membership?.name ?? (account.isOwner ? 'Owner' : 'Member');
     const challenge = await issueChallenge(p, account.id);
@@ -126,7 +146,7 @@ export function passkeyRegisterRoutes(app: Hono<AppEnv>, p: Platform) {
 
   app.post('/api/passkeys/register/verify', async (c) => {
     const account = c.var.account;
-    const body = await readJson<{ challengeId?: unknown; response?: RegistrationResponseJSON }>(c);
+    const body = await readJson<{ challengeId?: unknown; response?: RegistrationResponseJSON; name?: unknown }>(c);
     if (!body.response) throw new HttpError(400, 'response is required.');
     const challenge = await spendChallenge(p, body.challengeId);
     if (challenge.account_id !== account.id) throw new HttpError(403, 'This challenge belongs to someone else.');
@@ -145,12 +165,13 @@ export function passkeyRegisterRoutes(app: Hono<AppEnv>, p: Platform) {
 
     const { credential } = result.registrationInfo;
     await p.db.run(
-      'INSERT INTO passkeys (credential_id, account_id, public_key, counter, created_at) VALUES (?, ?, ?, ?, ?)',
+      'INSERT INTO passkeys (credential_id, account_id, public_key, counter, created_at, name) VALUES (?, ?, ?, ?, ?, ?)',
       credential.id,
       account.id,
       base64url(credential.publicKey),
       credential.counter,
       now(),
+      cleanText(body.name, 80),
     );
     return c.json({ credentialId: credential.id }, 201);
   });

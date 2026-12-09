@@ -688,7 +688,7 @@ await step('a passkey is registered under the link host, not the server address'
   assert.equal(options.publicKey.challenge, undefined, 'the server must not hand out a ready-made challenge');
   assert.match(options.publicKey.user.name, /^Robin \(/);
   const response = registrationResponse(challengeFor(SERVER, options.nonce));
-  const saved = await post('/api/passkeys/register/verify', owner.secret, { challengeId: options.challengeId, response });
+  const saved = await post('/api/passkeys/register/verify', owner.secret, { challengeId: options.challengeId, response, name: 'Test phone' });
   assert.equal(saved.credentialId, b64url(credentialId));
   assert.equal((await get('/api/me', owner.secret)).account.hasPasskey, true);
 });
@@ -720,6 +720,18 @@ await step('an unknown passkey is told it belongs elsewhere', async () => {
   const options = await loginOptions();
   const response = { ...assertionResponse(challengeFor(SERVER, options.nonce)), id: b64url(randomBytes(16)) };
   await post('/api/passkeys/login/verify', undefined, { challengeId: options.challengeId, response }, 404);
+});
+await step('a person lists their own passkeys and can remove one, which stops it signing in', async () => {
+  const mine = (await get('/api/passkeys', owner.secret)).passkeys;
+  assert.equal(mine.length, 1);
+  assert.equal(mine[0].id, b64url(credentialId));
+  assert.equal(mine[0].name, 'Test phone');
+  assert.ok(mine[0].lastUsedAt >= mine[0].createdAt);
+  assert.deepEqual((await get('/api/passkeys', june.secret)).passkeys, []);
+  await expectJson(await api(`/api/passkeys/${mine[0].id}`, { method: 'DELETE', secret: june.secret }), 404);
+  await expectJson(await api(`/api/passkeys/${mine[0].id}`, { method: 'DELETE', secret: owner.secret }), 200);
+  assert.equal((await get('/api/me', owner.secret)).account.hasPasskey, false);
+  await post('/api/passkeys/login/options', undefined, undefined, 404);
 });
 
 console.log(`\n${passed} checks passed.`);

@@ -380,6 +380,37 @@ await step('a video keeps its length', async () => {
   const part = await api(video.file, { secret: friend.secret, headers: { range: 'bytes=0-99' } });
   assert.deepEqual([part.status, part.headers.get('content-type'), (await part.arrayBuffer()).byteLength], [206, 'video/mp4', 100]);
 });
+await step('whoever added a photo can reword it and change who sees it; nobody else can', async () => {
+  const change = async (as, item, body, status = 200) => expectJson(await api(`/api/media/${item.id}`, { method: 'PATCH', secret: as, body }), status);
+  const item = await addMedia(owner.secret, { caption: 'Before', audience: 'groups', groupIds: [groupId('Mum’s side')] });
+  assert.equal(item.canEdit, true);
+  assert.equal((await timeline(mum.secret)).items.find((entry) => entry.id === item.id).canEdit, false);
+  await change(mum.secret, item, { caption: 'Mine now' }, 403);
+  // Someone who cannot see it learns nothing, a second parent included.
+  await change(dad.secret, item, { caption: 'Mine now' }, 404);
+  await change(parent2.secret, item, { audience: 'everyone' }, 404);
+
+  const reworded = await change(owner.secret, item, { caption: '  After  ' });
+  assert.deepEqual([reworded.caption, reworded.audience, reworded.groupIds], ['After', 'groups', [groupId('Mum’s side')]]);
+  assert.deepEqual(await whoSees(item, { mum, dad, parent2 }), { mum: true, dad: false, parent2: false });
+
+  const moved = await change(owner.secret, item, { audience: 'groups', groupIds: [groupId('Dad’s side')] });
+  assert.deepEqual([moved.caption, moved.groupIds], ['After', [groupId('Dad’s side')]]);
+  assert.deepEqual(await whoSees(item, { mum, dad, parent2 }), { mum: false, dad: true, parent2: false });
+
+  await change(owner.secret, item, { audience: 'admins' });
+  assert.deepEqual(await whoSees(item, { mum, dad, parent2 }), { mum: false, dad: false, parent2: true });
+  await change(owner.secret, item, { audience: 'everyone', caption: '' });
+  assert.deepEqual(await whoSees(item, { mum, dad, friend }), { mum: true, dad: true, friend: true });
+
+  await change(owner.secret, item, {}, 400);
+  await change(owner.secret, item, { audience: 'groups', groupIds: [] }, 400);
+  await change(owner.secret, item, { audience: 'nobody' }, 400);
+  // A group you are not in cannot be chosen.
+  const friends = await addMedia(friend.secret);
+  await change(friend.secret, friends, { audience: 'groups', groupIds: [groupId('Mum’s side')] }, 400);
+});
+
 // ---------- Comments and reactions, and who sees them ----------
 const activity = (as, item, status = 200) => get(`/api/media/${item.id}/activity`, as, status);
 const comment = (as, item, body, parentId, status = 201) => post(`/api/media/${item.id}/comments`, as, { body, parentId }, status);

@@ -100,6 +100,7 @@ async function present(p: Platform, viewer: MemberRow, rows: MediaRow[]) {
       addedBy: row.member_id !== null && names.has(row.member_id) ? { id: row.member_id, name: names.get(row.member_id) ?? null } : null,
       mine: isMine,
       canDelete: isMine || viewer.role === 'admin',
+      canEdit: isMine,
       canComment: viewer.role === 'admin' || viewer.can_comment === 1,
       ...social.get(row.id)!,
       ...(isMine ? { audience: row.audience, groupIds: groupsOf.get(row.id) ?? [] } : {}),
@@ -128,6 +129,19 @@ async function finishedUpload(p: Platform, c: Ctx, id: unknown, what: string, ty
   if (row.completed_at === null) throw new HttpError(409, `The ${what} has not finished uploading.`);
   if (!types.some((type) => row.content_type.startsWith(type))) throw new HttpError(400, `The ${what} is not the right kind of file.`);
   return row;
+}
+
+/**
+ * Who a request asks to share with. Only groups the person is in can be chosen: the others do
+ * not exist as far as they can tell.
+ */
+async function chosenAudience(p: Platform, member: MemberRow, body: Record<string, unknown>): Promise<{ audience: Audience; groupIds: string[] }> {
+  const audience: Audience = body.audience === 'groups' || body.audience === 'admins' ? body.audience : 'everyone';
+  if (audience !== 'groups') return { audience, groupIds: [] };
+  const own = new Set((await ownGroups(p, member.id)).map((group) => group.id));
+  const groupIds = Array.isArray(body.groupIds) ? [...new Set(body.groupIds.filter((id): id is string => typeof id === 'string'))] : [];
+  if (groupIds.length === 0 || groupIds.some((id) => !own.has(id))) throw new HttpError(400, 'Choose groups you belong to.');
+  return { audience, groupIds };
 }
 
 const wholeNumber = (value: unknown, min: number, max: number): number | null =>
@@ -174,14 +188,7 @@ export function mediaRoutes(app: Hono<AppEnv>, p: Platform) {
     const takenAt = Math.min(wholeNumber(body.takenAt, 1, Number.MAX_SAFE_INTEGER) ?? now(), now() + DAY_MS);
     const caption = cleanText(body.caption, MAX_CAPTION) ?? '';
 
-    const audience: Audience = body.audience === 'groups' || body.audience === 'admins' ? body.audience : 'everyone';
-    let groupIds: string[] = [];
-    if (audience === 'groups') {
-      // Only groups the uploader is in: the others do not exist as far as they can tell.
-      const own = new Set((await ownGroups(p, member.id)).map((group) => group.id));
-      groupIds = Array.isArray(body.groupIds) ? [...new Set(body.groupIds.filter((id): id is string => typeof id === 'string'))] : [];
-      if (groupIds.length === 0 || groupIds.some((id) => !own.has(id))) throw new HttpError(400, 'Choose groups you belong to.');
-    }
+    const { audience, groupIds } = await chosenAudience(p, member, body);
 
     const file = await finishedUpload(p, c, body.fileUploadId, kind, kind === 'video' ? ['video/'] : ['image/']);
     const thumb = await finishedUpload(p, c, body.thumbUploadId, 'thumbnail', ['image/']);
@@ -235,6 +242,35 @@ export function mediaRoutes(app: Hono<AppEnv>, p: Platform) {
       return serveStored(p, c, upload);
     });
   }
+
+  /**
+   * The person who added something can reword its caption and change who it is shared with.
+   * Nobody else can, parents included. Narrowing who sees it hides it from the others at once;
+   * what they already wrote under it stays for those who still can.
+   */
+  app.patch('/api/media/:mediaId', async (c) => {
+    const { row, viewer } = await requireMedia(p, c);
+    if (row.member_id !== viewer.id) throw new HttpError(403, 'You can only change what you added.');
+    const body = await readJson<Record<string, unknown>>(c);
+    const statements: Statement[] = [];
+    if (body.caption !== undefined) {
+      if (typeof body.caption !== 'string') throw new HttpError(400, 'caption must be text.');
+      statements.push(statement('UPDATE media SET caption = ? WHERE id = ?', cleanText(body.caption, MAX_CAPTION) ?? '', row.id));
+    }
+    if (body.audience !== undefined) {
+      if (body.audience !== 'everyone' && body.audience !== 'groups' && body.audience !== 'admins') throw new HttpError(400, 'audience must be everyone, groups or admins.');
+      const { audience, groupIds } = await chosenAudience(p, viewer, body);
+      statements.push(
+        statement('UPDATE media SET audience = ? WHERE id = ?', audience, row.id),
+        statement('DELETE FROM media_groups WHERE media_id = ?', row.id),
+        ...groupIds.map((groupId) => statement('INSERT INTO media_groups (media_id, group_id) VALUES (?, ?)', row.id, groupId)),
+      );
+    }
+    if (statements.length === 0) throw new HttpError(400, 'Nothing to change.');
+    await p.db.batch(statements);
+    const changed = await p.db.first<MediaRow>('SELECT m.* FROM media m WHERE m.id = ?', row.id);
+    return c.json((await present(p, viewer, [changed!]))[0]);
+  });
 
   /** The person who added something can delete it, and so can a parent who can see it. */
   app.delete('/api/media/:mediaId', async (c) => {

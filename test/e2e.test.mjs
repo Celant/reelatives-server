@@ -221,6 +221,23 @@ await step('a parent moves someone between the groups the parent is in', async (
   await setGroups(owner.secret, alex.memberId, ['no-such-group'], 400);
   await setGroups(owner.secret, 'no-such-member', [], 404);
 });
+await step('a parent renames anyone, and an invite renamed before use passes the new name on', async () => {
+  const rename = async (as, memberId, name, status = 200) => expectJson(await api(`/api/albums/${album.id}/members/${memberId}`, { method: 'PATCH', secret: as, body: { name } }), status);
+  assert.equal((await rename(owner.secret, alex.memberId, '  Uncle Alex  ')).name, 'Uncle Alex');
+  assert.equal((await get(`/api/albums/${album.id}`, alex.secret)).me.name, 'Uncle Alex');
+  await rename(owner.secret, album.me.id, 'Robin C');
+  assert.equal((await get(`/api/albums/${album.id}`, owner.secret)).me.name, 'Robin C');
+  await rename(owner.secret, alex.memberId, '   ', 400);
+  await rename(june.secret, alex.memberId, 'Not allowed', 403);
+  await rename(owner.secret, 'no-such-member', 'X', 404);
+
+  const pending = await invite({ name: 'Aunt Pirya' });
+  await rename(owner.secret, pending.memberId, 'Aunt Priya');
+  assert.equal((await get(`/api/invites/${tokenOf(pending.link)}`)).memberName, 'Aunt Priya');
+  await expectJson(await api(`/api/albums/${album.id}/members/${pending.memberId}`, { method: 'DELETE', secret: owner.secret }), 200);
+  await rename(owner.secret, alex.memberId, 'Alex');
+  await rename(owner.secret, album.me.id, 'Robin');
+});
 await step('only parents can invite, and an album is invisible from outside', async () => {
   await post(`/api/albums/${album.id}/invites`, june.secret, { name: 'X' }, 403);
   const other = await post('/api/albums', owner.secret, { name: 'Second album', myName: 'Robin', groups: ['Elsewhere'] });

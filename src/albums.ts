@@ -481,6 +481,21 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
   });
 
   /**
+   * What someone is called in this album. A parent can rename anyone, themselves included. An
+   * invite renamed before it is used hands the new name to whoever joins with it.
+   */
+  app.patch('/api/albums/:albumId/members/:memberId', async (c) => {
+    const admin = await requireAdmin(p, c, c.req.param('albumId'));
+    const member = await p.db.first<MemberRow>('SELECT * FROM members WHERE id = ? AND album_id = ?', c.req.param('memberId'), admin.album_id);
+    if (!member) throw new HttpError(404, 'Member not found.');
+    const body = await readJson<{ name?: unknown }>(c);
+    const name = cleanText(body.name, 40);
+    if (!name) throw new HttpError(400, 'Everyone needs a name.');
+    await p.db.run('UPDATE members SET name = ? WHERE id = ?', name, member.id);
+    return c.json({ memberId: member.id, name });
+  });
+
+  /**
    * Keeps two sets of relatives from seeing each other, anywhere a person can appear. Parents
    * are never part of a rule: they see everyone and everyone sees them.
    */

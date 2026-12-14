@@ -27,6 +27,7 @@ function page(title: string, body: string): string {
   body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 16px; background: var(--bg); color: var(--ink); font: 17px/1.5 system-ui, -apple-system, sans-serif; }
   main { width: 100%; max-width: 420px; background: var(--card); border: 1px solid var(--line); border-radius: 20px; padding: 28px 24px; }
   h1 { margin: 0 0 8px; font-size: 24px; line-height: 1.25; }
+  h2 { margin: 24px 0 8px; font-size: 17px; }
   p { margin: 0 0 16px; color: var(--muted); }
   p:last-child { margin-bottom: 0; }
   a.button { display: block; text-align: center; padding: 14px 16px; border-radius: 12px; font-weight: 600; text-decoration: none; margin-top: 12px; }
@@ -166,12 +167,27 @@ function qrSvg(text: string): string {
  */
 function deletePage(p: Platform): string {
   return page(
-    'Delete your account',
-    `  <h1>Delete your account</h1>
+    'Delete your Reelatives account',
+    `  <h1>Delete your Reelatives account</h1>
+  <h2>How to delete it</h2>
+  <ul>
+    <li>In the Reelatives app: open Settings, then tap Delete my account.</li>
+    <li>Or here, if you have a passkey: sign in below, then confirm.</li>
+  </ul>
   <p id="say">Sign in with your passkey to see what will be deleted.</p>
   <ul id="list" hidden></ul>
   <a class="button primary" id="go" href="#">Sign in with a passkey</a>
-  <p style="margin-top:16px;font-size:15px">No passkey? Open the app, then Settings, then Delete my account.</p>
+  <h2>What is deleted</h2>
+  <ul>
+    <li>Your account, your name, your sign-ins and passkeys.</li>
+    <li>Your comments, your hearts, and the record of what you have seen.</li>
+    <li>Any album you are the only parent of, with every photo, video and comment in it.</li>
+  </ul>
+  <h2>What is kept</h2>
+  <ul>
+    <li>Photos and videos you added to someone else’s album stay there, without your name. Delete them first if you want them gone.</li>
+    <li>Deleted files are removed from storage within 30 days. Nothing else is kept.</li>
+  </ul>
 <script>
 (function () {
   var rpId = ${JSON.stringify(p.config.linkHost.split(':')[0])};

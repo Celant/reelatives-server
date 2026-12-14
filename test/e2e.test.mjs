@@ -930,7 +930,7 @@ await step('deleting an account: a relative leaves and their photos stay; whoeve
 
   assert.equal((await get('/api/account', owner.secret)).canDelete, false);
   await del('/api/account', owner.secret, 403);
-  assert.match(await (await api('/delete-account')).text(), /Delete your account/);
+  assert.match(await (await api('/delete-account')).text(), /Delete your Reelatives account/);
 });
 capture?.close();
 

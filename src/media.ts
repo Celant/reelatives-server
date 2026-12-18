@@ -1,6 +1,6 @@
 import type { Hono } from 'hono';
 
-import { type MemberRow, ownGroups, requireMember, storage } from './albums';
+import { type MemberRow, ownGroups, refusal, requireMember, usage } from './albums';
 import { type Platform, type Statement, statement } from './platform';
 import { notify } from './push';
 import { recentRoutes, seenByOn, seenCounts } from './recent';
@@ -253,8 +253,8 @@ export function mediaRoutes(app: Hono<AppEnv>, p: Platform) {
       throw new HttpError(409, 'That upload has already been used.');
     }
 
-    const room = await storage(p, member.album_id);
-    if (room.limit !== null && room.used + file.total_size + thumb.total_size > room.limit) throw new HttpError(403, 'This album is full. Nothing has been deleted.');
+    const refused = refusal(await usage(p, member.album_id), kind, file.total_size + thumb.total_size);
+    if (refused) throw new HttpError(403, refused);
 
     const id = newId();
     const statements: Statement[] = [

@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 
 import { accountRoutes } from './account';
-import { albumRoutes } from './albums';
+import { albumRoutes, planRoutes } from './albums';
 import { authRoutes, requireAccount } from './auth';
 import { mediaRoutes } from './media';
 import { pageRoutes } from './pages';
@@ -32,6 +32,7 @@ export function createApp(p: Platform): Hono<AppEnv> {
   authRoutes(app, p);
   passkeyLoginRoutes(app, p);
   serverReportRoutes(app, p);
+  planRoutes(app, p);
 
   // Everything registered below needs a signed-in device.
   app.use('/api/*', async (c, next) => {

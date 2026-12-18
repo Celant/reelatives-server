@@ -10,6 +10,8 @@ const MIN_PART_SIZE = 5 * MIB;
 // Workers accept request bodies up to 100 MB on the free plan, so parts stay well under that.
 const MAX_PART_SIZE = 64 * MIB;
 const MAX_UPLOAD_SIZE = 4 * 1024 * MIB;
+// Room for one large video and the few photos a phone may have on the way at once.
+const MAX_LOOSE = 6 * 1024 * MIB;
 /** How many "send the next part here" answers one response carries. */
 const TARGETS_PER_RESPONSE = 32;
 
@@ -88,14 +90,15 @@ export function uploadRoutes(app: Hono<AppEnv>, p: Platform) {
     }
     const contentType = typeof body.contentType === 'string' && body.contentType ? body.contentType.slice(0, 100) : 'application/octet-stream';
 
-    // What one account has sent but not yet put in an album is limited too, so the album limit cannot be walked around.
-    if (p.config.albumBytes !== null && !c.var.account.isOwner) {
+    // What one account has sent but not yet put in an album is limited too, so the album limits cannot be walked around.
+    const looseLimit = p.config.openSignup ? Math.min(MAX_LOOSE, p.config.albumBytes ?? MAX_LOOSE) : p.config.albumBytes;
+    if (looseLimit !== null && !c.var.account.isOwner) {
       const loose = await p.db.first<{ n: number }>(
         `SELECT COALESCE(SUM(total_size), 0) AS n FROM uploads WHERE account_id = ?
            AND id NOT IN (SELECT file_upload_id FROM media) AND id NOT IN (SELECT thumb_upload_id FROM media)`,
         c.var.account.id,
       );
-      if ((loose?.n ?? 0) + size > p.config.albumBytes) throw new HttpError(403, 'This album is full. Nothing has been deleted.');
+      if ((loose?.n ?? 0) + size > looseLimit) throw new HttpError(403, 'Too much is waiting to be added to an album. Finish adding that first.');
     }
 
     const id = newId();

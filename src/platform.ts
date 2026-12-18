@@ -59,8 +59,17 @@ export interface Config {
   playStoreUrl: string;
   /** Lets whoever runs the server mint an owner link from the command line, and read reports sent to the server. */
   adminToken: string | null;
-  /** The most one album made by sign-up may hold, in bytes. Null for no limit. Albums made by the server's owner are never limited. */
+  /**
+   * What a free album made by sign-up may hold: a number of photos and a length of video, counted
+   * separately so that running out of video never stops photos. Null for no limit. Albums made by
+   * the server's owner are never limited.
+   */
+  freePhotos: number | null;
+  freeVideoMs: number | null;
+  /** An optional ceiling on a free album in bytes, on top of the two above. Null for none. */
   albumBytes: number | null;
+  /** The most a paid album may hold, in bytes. Null for no limit. */
+  paidBytes: number | null;
   /** How many accounts one network address may create in a day, and how many the whole server may. */
   signupsPerAddress: number;
   signupsPerDay: number;
@@ -103,8 +112,11 @@ export function readConfig(vars: Record<string, unknown>): Config {
     appStoreUrl: text('APP_STORE_URL'),
     playStoreUrl: text('PLAY_STORE_URL'),
     adminToken: text('ADMIN_TOKEN') || null,
-    // 5 GB each once anyone can sign up; no limit on a family's own server.
-    albumBytes: count('ALBUM_BYTES', openSignup ? 5 * 1024 ** 3 : 0) || null,
+    // Once anyone can sign up: 10,000 photos and two hours of video for free. No limit on a family's own server.
+    freePhotos: count('FREE_PHOTOS', openSignup ? 10_000 : 0) || null,
+    freeVideoMs: count('FREE_VIDEO_MINUTES', openSignup ? 120 : 0) * 60_000 || null,
+    albumBytes: count('ALBUM_BYTES', 0) || null,
+    paidBytes: count('PAID_BYTES', openSignup ? 100 * 1024 ** 3 : 0) || null,
     signupsPerAddress: count('SIGNUPS_PER_ADDRESS', 10),
     signupsPerDay: count('SIGNUPS_PER_DAY', 300),
     reportWebhook: text('REPORT_WEBHOOK'),

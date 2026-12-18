@@ -264,6 +264,8 @@ export function pageRoutes(app: Hono<AppEnv>, p: Platform) {
       apiLevel: API_LEVEL,
       linkHost: p.config.linkHost,
       openSignup: p.config.openSignup,
+      // What a free album holds. Null where there is no limit, which is every family's own server.
+      free: p.config.openSignup ? { photos: p.config.freePhotos, videoMinutes: p.config.freeVideoMs === null ? null : p.config.freeVideoMs / 60_000 } : null,
       albumBytes: p.config.albumBytes,
       termsUrl: p.config.termsUrl || null,
       privacyUrl: p.config.privacyUrl || null,

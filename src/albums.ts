@@ -1,6 +1,6 @@
 import type { Hono } from 'hono';
 
-import { mintInvite } from './auth';
+import { mintInvite, requireAdminToken } from './auth';
 import { type Platform, type Statement, statement } from './platform';
 import { forgetMember, visiblePerson } from './social';
 import { type AppEnv, cleanText, type Ctx, HttpError, inviteLink, newId, now, randomToken, readJson, sha256Hex } from './util';
@@ -142,17 +142,73 @@ export const forgetKeepApart = (memberId: string, albumId: string): Statement[] 
 ];
 
 /**
- * How much an album holds and how much it may. Deleted items stop counting at once, though their
- * files linger for a while. An album made by the server's owner has no limit.
+ * The server never opens a file, so it cannot check that a "photo" is one or how long a video
+ * runs. Instead anything oversized is counted as more than one: a photo as one for every 16 MB,
+ * a video as at least a second for every 3 MB (24 Mbit/s; the app sends about 8). An honest
+ * upload is never near either, and a dishonest one gains nothing.
  */
-export async function storage(p: Platform, albumId: string): Promise<{ used: number; limit: number | null }> {
-  const used = await p.db.first<{ n: number }>(
-    `SELECT COALESCE(SUM(u.total_size), 0) AS n FROM media m JOIN uploads u ON u.id IN (m.file_upload_id, m.thumb_upload_id)
-     WHERE m.album_id = ? AND m.deleted_at IS NULL`,
+const PHOTO_BYTES = 16 * 1024 * 1024;
+const VIDEO_BYTES_PER_MS = 3000;
+
+export interface Usage {
+  /** When the paid plan runs out. Null for an album that has never been paid for. */
+  paidUntil: number | null;
+  paid: boolean;
+  photos: { used: number; limit: number | null };
+  videoMs: { used: number; limit: number | null };
+  bytes: { used: number; limit: number | null };
+}
+
+/**
+ * How much an album holds and how much it may. Deleted items stop counting at once, though their
+ * files linger for a while. An album made by the server's owner has no limit. A free album is
+ * limited by photos and by video separately; a paid one only by its size.
+ */
+export async function usage(p: Platform, albumId: string): Promise<Usage> {
+  const rows = await p.db.all<{ kind: 'photo' | 'video'; bytes: number; charge: number }>(
+    `SELECT kind, COALESCE(SUM(size), 0) AS bytes, COALESCE(SUM(charge), 0) AS charge FROM (
+       SELECT m.kind, f.total_size + t.total_size AS size,
+         CASE m.kind WHEN 'video' THEN MAX(COALESCE(m.duration_ms, 0), (f.total_size + t.total_size) / ${VIDEO_BYTES_PER_MS})
+           ELSE MAX(1, (f.total_size + t.total_size + ${PHOTO_BYTES - 1}) / ${PHOTO_BYTES}) END AS charge
+       FROM media m JOIN uploads f ON f.id = m.file_upload_id JOIN uploads t ON t.id = m.thumb_upload_id
+       WHERE m.album_id = ? AND m.deleted_at IS NULL) GROUP BY kind`,
     albumId,
   );
-  const maker = await p.db.first<{ is_owner: number | null }>('SELECT acc.is_owner FROM albums a LEFT JOIN accounts acc ON acc.id = a.created_by WHERE a.id = ?', albumId);
-  return { used: used?.n ?? 0, limit: maker?.is_owner === 1 ? null : p.config.albumBytes };
+  const of = (kind: 'photo' | 'video') => rows.find((row) => row.kind === kind) ?? { bytes: 0, charge: 0 };
+  const album = await p.db.first<{ paid_until: number | null; is_owner: number | null }>(
+    'SELECT a.paid_until, acc.is_owner FROM albums a LEFT JOIN accounts acc ON acc.id = a.created_by WHERE a.id = ?',
+    albumId,
+  );
+  const paidUntil = album?.paid_until ?? null;
+  const paid = paidUntil !== null && paidUntil > now();
+  const unlimited = album?.is_owner === 1;
+  const free = !unlimited && !paid;
+  return {
+    paidUntil,
+    paid,
+    photos: { used: of('photo').charge, limit: free ? p.config.freePhotos : null },
+    videoMs: { used: of('video').charge, limit: free ? p.config.freeVideoMs : null },
+    bytes: { used: of('photo').bytes + of('video').bytes, limit: unlimited ? null : paid ? p.config.paidBytes : p.config.albumBytes },
+  };
+}
+
+/** "2 hours", "90 minutes". */
+const length = (ms: number) => (ms % 3_600_000 === 0 ? `${ms / 3_600_000} ${ms === 3_600_000 ? 'hour' : 'hours'}` : `${Math.round(ms / 60_000)} minutes`);
+
+/**
+ * Why one more photo or video cannot be added, or null if it can. The allowance has to be used up
+ * before anything is refused, so the last video may run a little over; that way nobody is told
+ * that this particular video is too long for what is left.
+ */
+export function refusal(room: Usage, kind: 'photo' | 'video', size: number): string | null {
+  if (room.bytes.limit !== null && room.bytes.used + size > room.bytes.limit) return 'This album is full. Nothing has been deleted.';
+  if (kind === 'photo' && room.photos.limit !== null && room.photos.used >= room.photos.limit) {
+    return `This album has reached its ${room.photos.limit.toLocaleString('en-GB')} free photos. Nothing has been deleted.`;
+  }
+  if (kind === 'video' && room.videoMs.limit !== null && room.videoMs.used >= room.videoMs.limit) {
+    return `This album has used its ${length(room.videoMs.limit)} of free video. Photos can still be added, and nothing has been deleted.`;
+  }
+  return null;
 }
 
 /**
@@ -226,6 +282,8 @@ async function openReports(p: Platform, albumId: string): Promise<number> {
 async function albumDetail(p: Platform, member: MemberRow) {
   const album = await p.db.first<{ id: string; name: string; house_rules: string; seen_by: number }>('SELECT id, name, house_rules, seen_by FROM albums WHERE id = ?', member.album_id);
   if (!album) throw new HttpError(404, 'Album not found.');
+  // Worked out only for someone who can add things: nobody else has a use for it.
+  const room = member.role === 'admin' || member.can_upload === 1 ? await usage(p, album.id) : null;
   const children = await p.db.all<{ id: string; nickname: string; birthday: string | null; due_date: string | null }>(
     'SELECT id, nickname, birthday, due_date FROM children WHERE album_id = ? ORDER BY created_at, rowid',
     album.id,
@@ -239,10 +297,47 @@ async function albumDetail(p: Platform, member: MemberRow) {
     // Groups and keep-apart rules are for parents. A relative is told nothing of either.
     groups: member.role === 'admin' ? await ownGroups(p, member.id) : [],
     ...(member.role === 'admin'
-      ? { keepApart: await keepApartRules(p, album.id), waiting: await waitingCount(p, album.id), reports: await openReports(p, album.id), storage: await storage(p, album.id) }
+      ? { keepApart: await keepApartRules(p, album.id), waiting: await waitingCount(p, album.id), reports: await openReports(p, album.id) }
       : {}),
+    // Parents see the figures. `storage` is what apps from before the free allowance changed read.
+    ...(room && member.role === 'admin' ? { usage: room, storage: { used: room.bytes.used, limit: room.bytes.limit } } : {}),
+    // A relative who can add things is told only whether there is room, never how much the album holds.
+    ...(room ? { adding: { photos: refusal(room, 'photo', 0) === null, videos: refusal(room, 'video', 0) === null } } : {}),
     me: me(member),
   };
+}
+
+/**
+ * For whoever runs the server, with the admin token: what an album holds, and making it a paid
+ * album or a free one again. This is how a payment, or a year given as a present, is recorded.
+ * Registered before the sign-in check.
+ */
+export function planRoutes(app: Hono<AppEnv>, p: Platform) {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const find = async (c: Ctx) => {
+    await requireAdminToken(p, c);
+    const album = await p.db.first<{ id: string; paid_until: number | null }>('SELECT id, paid_until FROM albums WHERE id = ?', c.req.param('albumId') ?? '');
+    if (!album) throw new HttpError(404, 'Album not found.');
+    return album;
+  };
+
+  app.get('/api/admin/albums/:albumId/plan', async (c) => c.json(await usage(p, (await find(c)).id)));
+
+  /** `{"days": 365}` adds to whatever paid time is left. `{"paidUntil": null}` ends it now. */
+  app.post('/api/admin/albums/:albumId/plan', async (c) => {
+    const album = await find(c);
+    const body = await readJson<{ days?: unknown; paidUntil?: unknown }>(c);
+    let paidUntil: number | null;
+    if (typeof body.days === 'number' && Number.isInteger(body.days) && body.days > 0 && body.days <= 3660) {
+      paidUntil = Math.max(album.paid_until ?? 0, now()) + body.days * DAY_MS;
+    } else if (body.paidUntil === null) {
+      paidUntil = null;
+    } else {
+      throw new HttpError(400, 'Send {"days": a whole number} to add paid time, or {"paidUntil": null} to end it.');
+    }
+    await p.db.run('UPDATE albums SET paid_until = ? WHERE id = ?', paidUntil, album.id);
+    return c.json(await usage(p, album.id));
+  });
 }
 
 export function albumRoutes(app: Hono<AppEnv>, p: Platform) {

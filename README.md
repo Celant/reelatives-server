@@ -83,6 +83,20 @@ curl -X POST https://<host>/api/admin/reports/<id> -H 'x-admin-token: <token>' -
 
 People delete their own account in the app, or at `https://<host>/delete-account` with a passkey. They leave every album; what they wrote goes, and photos they added stay without their name. An album whose only parent deletes their account is deleted for everyone.
 
+## Free and paid albums
+
+This only matters on a server with `OPEN_SIGNUP` on. An album made by signing up is free, and holds a set number of photos and a set length of video (the settings below). The server never opens a file, so it takes the phone's word for what each one is; anything oversized is counted as more than one photo, or as longer than it says.
+
+A paid album has no limit on either, only on its total size. The server takes no payments itself. Whoever runs it records one with `ADMIN_TOKEN`:
+
+```bash
+curl https://<host>/api/admin/albums/<album id>/plan -H 'x-admin-token: <token>'
+curl -X POST https://<host>/api/admin/albums/<album id>/plan -H 'x-admin-token: <token>' -H 'content-type: application/json' -d '{"days":365}'
+curl -X POST https://<host>/api/admin/albums/<album id>/plan -H 'x-admin-token: <token>' -H 'content-type: application/json' -d '{"paidUntil":null}'
+```
+
+The first shows what the album holds. The second adds a year to whatever paid time is left. The third ends it. When paid time runs out the album goes back to the free limits and nothing is deleted.
+
 ## Settings
 
 Environment variables for Node and Docker; `vars` in `wrangler.jsonc` on Cloudflare. All are optional.
@@ -92,10 +106,13 @@ Environment variables for Node and Docker; `vars` in `wrangler.jsonc` on Cloudfl
 | `SERVER_NAME` | `Reelatives` | Shown in invites and in the name of each passkey, so someone with passkeys for two servers can tell them apart. |
 | `PUBLIC_URL` | taken from each request | The server's address as phones reach it. Set it when the server is behind a proxy. Invite links and passkeys depend on it being right. |
 | `OPEN_SIGNUP` | `false` | `true` lets anyone create an account and an album. Leave off for a family's own server. |
-| `ADMIN_TOKEN` | none | Enables the owner-link command above, and reading the reports sent to the server. On Cloudflare, set it as a secret. |
+| `ADMIN_TOKEN` | none | Enables the owner-link command above, reading the reports sent to the server, and making an album a paid one. On Cloudflare, set it as a secret. |
 | `LINK_HOST` | the published app's link host | Host of the invite link page and the passkey domain. It has to match the host built into the app, so leave it alone unless you build the app yourself. |
 | `PUSH_URL` | Expo's push service | Where notifications are handed over for delivery to phones. They say only that there is something new and the album's name. Set to `off` to send none. |
-| `ALBUM_BYTES` | 5 GB when `OPEN_SIGNUP` is on, otherwise no limit | The most an album made by sign-up may hold, in bytes. When it is full, adding stops and nothing is deleted. Albums made by the server's owner are never limited. |
+| `FREE_PHOTOS` | `10000` when `OPEN_SIGNUP` is on, otherwise no limit | How many photos a free album made by sign-up may hold. When it has them, adding photos stops and nothing is deleted. Albums made by the server's owner are never limited. |
+| `FREE_VIDEO_MINUTES` | `120` when `OPEN_SIGNUP` is on, otherwise no limit | How much video a free album may hold. Counted apart from photos: when it is used up, adding video stops and photos carry on. The last video may run over. |
+| `PAID_BYTES` | 100 GB when `OPEN_SIGNUP` is on, otherwise no limit | The most a paid album may hold, in bytes. A paid album has no limit on photos or video other than this. |
+| `ALBUM_BYTES` | no limit | An extra ceiling on a free album, in bytes, if you want one. |
 | `SIGNUPS_PER_ADDRESS` | `10` | How many accounts one network address may start in a day. Counted only where the platform reports the address (Cloudflare). |
 | `SIGNUPS_PER_DAY` | `300` | How many accounts the whole server accepts in a day. A fuse against a flood. |
 | `REPORT_WEBHOOK` | none | A chat or notification webhook that is sent `{"text": "..."}` when a report arrives for the server. It says only that one is waiting. |

@@ -1,10 +1,11 @@
 // Checks of a server that anyone may sign up on. Start one with small limits, for example:
-//   OPEN_SIGNUP=true ALBUM_BYTES=10000 SIGNUPS_PER_ADDRESS=2 SIGNUPS_PER_DAY=6 PUSH_URL=off node dist/server.mjs
-// Usage: node test/open.test.mjs [serverUrl]
+//   OPEN_SIGNUP=true FREE_PHOTOS=3 FREE_VIDEO_MINUTES=1 ADMIN_TOKEN=test SIGNUPS_PER_ADDRESS=2 SIGNUPS_PER_DAY=6 PUSH_URL=off node dist/server.mjs
+// Usage: node test/open.test.mjs [serverUrl] [adminToken]
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
 
 const SERVER = (process.argv[2] ?? 'http://localhost:8787').replace(/\/$/, '');
+const ADMIN = { 'x-admin-token': process.argv[3] ?? 'test' };
 const b64url = (buf) => Buffer.from(buf).toString('base64url');
 const sha256 = (data) => createHash('sha256').update(data).digest();
 
@@ -33,7 +34,7 @@ async function step(name, fn) {
 console.log(`Testing ${SERVER}`);
 const info = await get('/.well-known/reelatives');
 assert.equal(info.openSignup, true, 'start the server with OPEN_SIGNUP=true');
-assert.equal(info.albumBytes, 10000, 'start the server with ALBUM_BYTES=10000');
+assert.deepEqual(info.free, { photos: 3, videoMinutes: 1 }, 'start the server with FREE_PHOTOS=3 FREE_VIDEO_MINUTES=1');
 
 /** Saves a passkey for an account, with a software authenticator standing in for the phone. */
 async function savePasskey(secret) {
@@ -69,6 +70,12 @@ const addPhoto = async (secret, albumId, status = 201) => {
   return post(`/api/albums/${albumId}/media`, secret, { kind: 'photo', width: 100, height: 100, fileUploadId: file.id, thumbUploadId: thumb.id }, status);
 };
 
+const addVideo = async (secret, albumId, status = 201) => {
+  const file = await upload(secret, 'video/mp4');
+  const thumb = await upload(secret, 'image/jpeg');
+  return post(`/api/albums/${albumId}/media`, secret, { kind: 'video', width: 100, height: 100, durationMs: 40_000, fileUploadId: file.id, thumbUploadId: thumb.id }, status);
+};
+
 let parent;
 let album;
 await step('signing up needs the terms agreed to', async () => {
@@ -82,24 +89,59 @@ await step('an album needs a passkey first, and each account gets one', async ()
   album = await post('/api/albums', parent.secret, { name: 'Ours', myName: 'Sam' });
   await post('/api/albums', parent.secret, { name: 'Another', myName: 'Sam' }, 403);
 });
-await step('the album fills up at its limit, and nothing is deleted', async () => {
+await step('free video runs out without stopping photos, and nothing is deleted', async () => {
+  await addVideo(parent.secret, album.id);
+  // The allowance has to be used up before a video is refused, so this one may run over.
+  await addVideo(parent.secret, album.id);
+  const refused = await addVideo(parent.secret, album.id, 403);
+  assert.match(refused.error, /1 minutes of free video/);
+  await addPhoto(parent.secret, album.id);
+  const detail = await get(`/api/albums/${album.id}`, parent.secret);
+  assert.deepEqual(detail.usage, { paidUntil: null, paid: false, photos: { used: 1, limit: 3 }, videoMs: { used: 80_000, limit: 60_000 }, bytes: { used: 12288, limit: null } });
+  assert.deepEqual(detail.storage, { used: 12288, limit: null });
+  assert.deepEqual(detail.adding, { photos: true, videos: false });
+});
+await step('free photos run out at their own limit', async () => {
   await addPhoto(parent.secret, album.id);
   await addPhoto(parent.secret, album.id);
   const refused = await addPhoto(parent.secret, album.id, 403);
-  assert.match(refused.error, /full/);
-  const detail = await get(`/api/albums/${album.id}`, parent.secret);
-  assert.deepEqual(detail.storage, { used: 8192, limit: 10000 });
-  assert.equal((await get(`/api/albums/${album.id}/media`, parent.secret)).items.length, 2);
-  // What was sent but never added counts too, so sending without adding does not get round the limit.
-  await upload(parent.secret, 'image/jpeg');
-  await upload(parent.secret, 'image/jpeg');
-  await upload(parent.secret, 'image/jpeg', 403);
+  assert.match(refused.error, /3 free photos/);
+  assert.equal((await get(`/api/albums/${album.id}/media`, parent.secret)).items.length, 5);
+});
+await step('a relative who can add is told whether there is room, and not how much the album holds', async () => {
+  const invite = await post(`/api/albums/${album.id}/invites`, parent.secret, { name: 'Grandad', canUpload: true });
+  const grandad = await post('/api/join', undefined, { token: invite.link.slice(invite.link.lastIndexOf('/') + 1) });
+  const detail = await get(`/api/albums/${album.id}`, grandad.secret);
+  assert.deepEqual(detail.adding, { photos: false, videos: false });
+  assert.equal(detail.usage, undefined);
+  assert.equal(detail.storage, undefined);
+});
+await step('a paid album takes more of both, and goes back to the free limits when the time runs out', async () => {
+  const plan = `/api/admin/albums/${album.id}/plan`;
+  await expectJson(await api(plan, { method: 'POST', body: { days: 30 } }), 403);
+  await expectJson(await api(plan, { method: 'POST', body: { days: 0 }, headers: ADMIN }), 400);
+  const paid = await expectJson(await api(plan, { method: 'POST', body: { days: 30 }, headers: ADMIN }), 200);
+  assert.equal(paid.paid, true);
+  assert.equal(paid.photos.limit, null);
+  assert.equal(paid.videoMs.limit, null);
+  assert.equal(paid.bytes.limit, 100 * 1024 ** 3);
+  // More paid time is added to what is left.
+  const longer = await expectJson(await api(plan, { method: 'POST', body: { days: 30 }, headers: ADMIN }), 200);
+  assert.equal(longer.paidUntil - paid.paidUntil, 30 * 24 * 60 * 60 * 1000);
+  await addVideo(parent.secret, album.id);
+  await addPhoto(parent.secret, album.id);
+  const ended = await expectJson(await api(plan, { method: 'POST', body: { paidUntil: null }, headers: ADMIN }), 200);
+  assert.equal(ended.paid, false);
+  await addVideo(parent.secret, album.id, 403);
+  await addPhoto(parent.secret, album.id, 403);
+  assert.equal((await get(`/api/albums/${album.id}/media`, parent.secret)).items.length, 7);
+  assert.deepEqual((await expectJson(await api(plan, { headers: ADMIN }), 200)).photos, { used: 4, limit: 3 });
 });
 await step('the only parent deleting their account deletes the album for everyone', async () => {
   const invite = await post(`/api/albums/${album.id}/invites`, parent.secret, { name: 'Nan' });
   const nan = await post('/api/join', undefined, { token: invite.link.slice(invite.link.lastIndexOf('/') + 1) });
   const preview = await get('/api/account', parent.secret);
-  assert.deepEqual(preview.albums, [{ id: album.id, name: 'Ours', role: 'admin', deletesAlbum: true, media: 2, people: 2 }]);
+  assert.deepEqual(preview.albums, [{ id: album.id, name: 'Ours', role: 'admin', deletesAlbum: true, media: 7, people: 3 }]);
   assert.equal((await get('/api/account', nan.secret)).albums[0].deletesAlbum, false);
   assert.deepEqual(await del('/api/account', parent.secret), { deleted: true, albums: [album.id] });
   await get('/api/me', parent.secret, 401);

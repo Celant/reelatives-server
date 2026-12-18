@@ -842,6 +842,9 @@ await step('a parent is told how much the album holds; the owner\'s own album ha
   const detail = await get(`/api/albums/${album.id}`, owner.secret);
   assert.ok(detail.storage.used > 0);
   assert.equal(detail.storage.limit, null);
+  assert.equal(detail.usage.photos.limit, null);
+  assert.equal(detail.usage.videoMs.limit, null);
+  assert.deepEqual(detail.adding, { photos: true, videos: true });
   assert.equal((await get(`/api/albums/${album.id}`, june.secret)).storage, undefined);
 });
 const ann = await joinAs({ name: 'Cousin Ann' });

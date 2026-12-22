@@ -83,10 +83,9 @@ await step('signing up needs the terms agreed to', async () => {
   parent = await post('/api/signup', undefined, { deviceName: 'Test phone', acceptedTerms: true });
   assert.equal((await get('/api/me', parent.secret)).account.canCreateAlbums, true);
 });
-await step('an album needs a passkey first, and each account gets one', async () => {
-  await post('/api/albums', parent.secret, { name: 'Ours', myName: 'Sam' }, 403);
-  await savePasskey(parent.secret);
+await step('each account gets one album, with or without a passkey', async () => {
   album = await post('/api/albums', parent.secret, { name: 'Ours', myName: 'Sam' });
+  await savePasskey(parent.secret);
   await post('/api/albums', parent.secret, { name: 'Another', myName: 'Sam' }, 403);
 });
 await step('free video runs out without stopping photos, and nothing is deleted', async () => {

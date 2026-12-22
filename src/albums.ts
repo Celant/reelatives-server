@@ -377,8 +377,7 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
       .slice(0, MAX_GROUPS);
 
     if (!account.isOwner) {
-      // Someone who signed up needs a way back in before they have anything to lose, and gets one album.
-      if (!(await p.db.first('SELECT 1 FROM passkeys WHERE account_id = ? LIMIT 1', account.id))) throw new HttpError(403, 'Save a passkey first.');
+      // Someone who signed up gets one album. A passkey is offered, not demanded: some phones can't save one.
       if (await p.db.first('SELECT 1 FROM albums WHERE created_by = ? LIMIT 1', account.id)) throw new HttpError(403, 'You already have an album here.');
     }
 

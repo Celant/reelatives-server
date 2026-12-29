@@ -122,7 +122,7 @@ On a server anyone can sign up on, `DEVICE_CHECK` asks each phone to prove it is
 - `optional`: a proof is checked when one is sent, and a wrong one is refused. A phone that sends none is let through. Use this until everyone has a build of the app that sends one.
 - `required`: no proof, no account. Phones that cannot be checked (an Android phone without Google Play, a build of the app you compiled yourself) cannot sign up.
 
-iPhones need nothing set up here: the check is tied to `APPLE_APP_ID`. For Android, link a Google Cloud project to the app in Play Console (Test and release, App integrity), switch on the Play Integrity API in that project, and give a service account in it the "Service Account User" role. Set `GOOGLE_CLOUD_PROJECT_NUMBER` to the project's number and `GOOGLE_PLAY_KEY` to the service account's JSON key. Until both are set, Android phones send no proof.
+iPhones need nothing set up here: the check is tied to `APPLE_APP_ID`. For Android, link a Google Cloud project to the app in Play Console (Test and release, App integrity), switch on the Play Integrity API in that project, and give a service account in it the "Service Account User" and "Service Usage Consumer" roles. Set `GOOGLE_CLOUD_PROJECT_NUMBER` to the project's number and `GOOGLE_PLAY_KEY` to the service account's JSON key. Until both are set, Android phones send no proof.
 
 ## Settings
 

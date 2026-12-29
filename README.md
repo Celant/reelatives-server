@@ -87,7 +87,7 @@ People delete their own account in the app, or at `https://<host>/delete-account
 
 This only matters on a server with `OPEN_SIGNUP` on. An album made by signing up is free, and holds a set number of photos and a set length of video (the settings below). The server never opens a file, so it takes the phone's word for what each one is; anything oversized is counted as more than one photo, or as longer than it says.
 
-A paid album has no limit on either, only on its total size. The server takes no payments itself. Whoever runs it records one with `ADMIN_TOKEN`:
+A paid album has no limit on either, only on its total size. Out of the box the server takes no payments. Whoever runs it records one with `ADMIN_TOKEN`:
 
 ```bash
 curl https://<host>/api/admin/albums/<album id>/plan -H 'x-admin-token: <token>'
@@ -96,6 +96,24 @@ curl -X POST https://<host>/api/admin/albums/<album id>/plan -H 'x-admin-token: 
 ```
 
 The first shows what the album holds. The second adds a year to whatever paid time is left. The third ends it. When paid time runs out the album goes back to the free limits and nothing is deleted.
+
+### Taking payment through the app stores
+
+With `PURCHASES=on` the app offers two things, and tells this server when either is bought:
+
+- **A plan**, taken out by a parent: a subscription, by the month or by the year, that the store renews.
+- **A year as a present**, from anyone in the album: paid once, never renewed, and added to whatever paid time the album has.
+
+The app hands over only the store's reference for the purchase. The server asks Apple or Google what it really is, which album it was bought for and when it runs out, so it needs a key for each store it takes payment through:
+
+- **Apple:** in App Store Connect, Users and Access, Integrations, In-App Purchase, generate a key. Set `APPLE_IAP_ISSUER` (the issuer ID), `APPLE_IAP_KEY_ID`, and `APPLE_IAP_KEY` (the contents of the `.p8` file).
+- **Google:** a service account with access to the app's orders and subscriptions in Play Console. Set `GOOGLE_PLAY_KEY` to the contents of its JSON key file.
+
+On Cloudflare, set the keys as secrets. The three products must exist in both stores under the same IDs (`plan_monthly`, `plan_yearly` and `gift_year` unless changed below); on Apple the two plans share one subscription group, and the present is a non-renewing subscription or a consumable.
+
+The server is not told by the stores when a plan renews. It asks instead: when a parent opens an album whose plan looks to have run out, and every hour for any plan about to. Parents get a notification a month before paid time that will not renew runs out, and on the day.
+
+`PURCHASES=test` swaps the stores for a pretend one that believes the app, for development and for `test/purchases.test.mjs`. Never set it on a server with real albums.
 
 ## Settings
 
@@ -115,6 +133,10 @@ Environment variables for Node and Docker; `vars` in `wrangler.jsonc` on Cloudfl
 | `ALBUM_BYTES` | no limit | An extra ceiling on a free album, in bytes, if you want one. |
 | `SIGNUPS_PER_ADDRESS` | `10` | How many accounts one network address may start in a day. Counted only where the platform reports the address (Cloudflare). |
 | `SIGNUPS_PER_DAY` | `300` | How many accounts the whole server accepts in a day. A fuse against a flood. |
+| `PURCHASES` | off | `on` takes payment for albums through the app stores, as described above. |
+| `APPLE_IAP_ISSUER`, `APPLE_IAP_KEY_ID`, `APPLE_IAP_KEY` | none | An App Store Connect in-app purchase key. Without it, purchases made on iPhone are turned away. |
+| `GOOGLE_PLAY_KEY` | none | The JSON key of a Google service account that can read the app's purchases. Without it, purchases made on Android are turned away. |
+| `PLAN_MONTHLY_PRODUCT`, `PLAN_YEARLY_PRODUCT`, `GIFT_PRODUCT` | `plan_monthly`, `plan_yearly`, `gift_year` | The product IDs as created in the stores. |
 | `REPORT_WEBHOOK` | none | A chat or notification webhook that is sent `{"text": "..."}` when a report arrives for the server. It says only that one is waiting. |
 | `TERMS_URL`, `PRIVACY_URL` | none | Shown to someone before they sign up. |
 | `APPLE_APP_ID`, `ANDROID_PACKAGE`, `ANDROID_CERT_SHA256`, `PASSKEY_EXTRA_ORIGINS` | the published app's values | Identity of the app, served in the files iOS and Android read to open invite links in the app. Only the link host's own server needs them. Never put the Android debug key's fingerprint here, because that key is public. |

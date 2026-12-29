@@ -8,6 +8,7 @@ import { pageRoutes } from './pages';
 import { passkeyLoginRoutes, passkeyRegisterRoutes } from './passkeys';
 import type { Platform } from './platform';
 import { serverReportRoutes } from './reports';
+import { purchaseRoutes } from './purchases';
 import { pushRoutes } from './push';
 import { uploadRoutes } from './uploads';
 import { type AppEnv, HttpError } from './util';
@@ -45,6 +46,7 @@ export function createApp(p: Platform): Hono<AppEnv> {
   pushRoutes(app, p);
   uploadRoutes(app, p);
   mediaRoutes(app, p);
+  purchaseRoutes(app, p);
 
   return app;
 }

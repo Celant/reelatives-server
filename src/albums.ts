@@ -2,6 +2,7 @@ import type { Hono } from 'hono';
 
 import { mintInvite, requireAdminToken } from './auth';
 import { type Platform, type Statement, statement } from './platform';
+import { planUntil, recheckPlans } from './purchases';
 import { forgetMember, visiblePerson } from './social';
 import { type AppEnv, cleanText, type Ctx, HttpError, inviteLink, newId, now, randomToken, readJson, sha256Hex } from './util';
 
@@ -154,6 +155,8 @@ export interface Usage {
   /** When the paid plan runs out. Null for an album that has never been paid for. */
   paidUntil: number | null;
   paid: boolean;
+  /** Whether a plan is what is paying for the album now, in which case the store renews it. */
+  renews: boolean;
   photos: { used: number; limit: number | null };
   videoMs: { used: number; limit: number | null };
   bytes: { used: number; limit: number | null };
@@ -179,13 +182,16 @@ export async function usage(p: Platform, albumId: string): Promise<Usage> {
     'SELECT a.paid_until, acc.is_owner FROM albums a LEFT JOIN accounts acc ON acc.id = a.created_by WHERE a.id = ?',
     albumId,
   );
-  const paidUntil = album?.paid_until ?? null;
+  // Paid for by a plan, by years given as presents, or both: whichever lasts longer.
+  const plan = await planUntil(p, albumId);
+  const paidUntil = album?.paid_until == null && plan === null ? null : Math.max(album?.paid_until ?? 0, plan ?? 0);
   const paid = paidUntil !== null && paidUntil > now();
   const unlimited = album?.is_owner === 1;
   const free = !unlimited && !paid;
   return {
     paidUntil,
     paid,
+    renews: plan !== null && plan > now(),
     photos: { used: of('photo').charge, limit: free ? p.config.freePhotos : null },
     videoMs: { used: of('video').charge, limit: free ? p.config.freeVideoMs : null },
     bytes: { used: of('photo').bytes + of('video').bytes, limit: unlimited ? null : paid ? p.config.paidBytes : p.config.albumBytes },
@@ -222,6 +228,7 @@ export async function removeMember(p: Platform, member: MemberRow): Promise<Stat
     statement('DELETE FROM group_members WHERE member_id = ?', member.id),
     ...forgetKeepApart(member.id, member.album_id),
     statement('UPDATE media SET member_id = NULL WHERE member_id = ?', member.id),
+    statement('UPDATE purchases SET member_id = NULL WHERE member_id = ?', member.id),
     ...forgetMember(member.id),
     statement('DELETE FROM push_sent WHERE member_id = ?', member.id),
     statement('DELETE FROM members WHERE id = ?', member.id),
@@ -269,6 +276,7 @@ export function deleteAlbum(albumId: string): Statement[] {
       albumId,
     ),
     statement('UPDATE members SET invited_by = NULL WHERE album_id = ?', albumId),
+    statement('DELETE FROM purchases WHERE album_id = ?', albumId),
     statement('DELETE FROM members WHERE album_id = ?', albumId),
     statement('DELETE FROM albums WHERE id = ?', albumId),
   ];
@@ -282,6 +290,7 @@ async function openReports(p: Platform, albumId: string): Promise<number> {
 async function albumDetail(p: Platform, member: MemberRow) {
   const album = await p.db.first<{ id: string; name: string; house_rules: string; seen_by: number }>('SELECT id, name, house_rules, seen_by FROM albums WHERE id = ?', member.album_id);
   if (!album) throw new HttpError(404, 'Album not found.');
+  if (member.role === 'admin') await recheckPlans(p, album.id);
   // Worked out only for someone who can add things: nobody else has a use for it.
   const room = member.role === 'admin' || member.can_upload === 1 ? await usage(p, album.id) : null;
   const children = await p.db.all<{ id: string; nickname: string; birthday: string | null; due_date: string | null }>(

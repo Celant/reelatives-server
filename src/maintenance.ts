@@ -1,5 +1,6 @@
 import { type MemberRow, removeGuest } from './albums';
 import type { Platform } from './platform';
+import { recheckPlans, sendPaidNotices } from './purchases';
 import { forgetMedia } from './social';
 import { now } from './util';
 
@@ -21,6 +22,9 @@ const GUEST_MS = 30 * DAY_MS;
 
 /** Housekeeping, run every hour or so by whatever scheduler the platform has. */
 export async function runMaintenance(p: Platform): Promise<void> {
+  await recheckPlans(p);
+  await sendPaidNotices(p);
+
   await p.db.run('DELETE FROM challenges WHERE expires_at < ?', now());
   await p.db.run('DELETE FROM invites WHERE expires_at < ?', now() - OLD_INVITE_MS);
 

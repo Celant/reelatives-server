@@ -96,7 +96,7 @@ await step('free video runs out without stopping photos, and nothing is deleted'
   assert.match(refused.error, /1 minutes of free video/);
   await addPhoto(parent.secret, album.id);
   const detail = await get(`/api/albums/${album.id}`, parent.secret);
-  assert.deepEqual(detail.usage, { paidUntil: null, paid: false, photos: { used: 1, limit: 3 }, videoMs: { used: 80_000, limit: 60_000 }, bytes: { used: 12288, limit: null } });
+  assert.deepEqual(detail.usage, { paidUntil: null, paid: false, renews: false, photos: { used: 1, limit: 3 }, videoMs: { used: 80_000, limit: 60_000 }, bytes: { used: 12288, limit: null } });
   assert.deepEqual(detail.storage, { used: 12288, limit: null });
   assert.deepEqual(detail.adding, { photos: true, videos: false });
 });

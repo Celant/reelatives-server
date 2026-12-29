@@ -2,6 +2,7 @@ import type { Hono } from 'hono';
 
 import { type MemberRow, requireMember } from './albums';
 import type { Platform } from './platform';
+import { recentGifts } from './purchases';
 import { visibleComment, visiblePerson } from './social';
 import { type AppEnv, type Ctx, HttpError, now } from './util';
 
@@ -143,6 +144,9 @@ export function recentRoutes<R extends Row, P extends Presented>(app: Hono<AppEn
       );
       for (const row of joined) entries.push({ type: 'joined', at: row.joined_at, by: { id: row.id, name: row.name } } as never);
     }
+
+    // And a year someone has given the album.
+    entries.push(...(await recentGifts(p, viewer, since)));
 
     entries.sort((a, b) => b.at - a.at);
     const seen = await p.db.first<{ recent_seen_at: number | null }>('SELECT recent_seen_at FROM members WHERE id = ?', viewer.id);

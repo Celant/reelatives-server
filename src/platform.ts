@@ -78,6 +78,21 @@ export interface Config {
   /** Where the terms and privacy policy can be read. Shown before sign-up. */
   termsUrl: string;
   privacyUrl: string;
+  /** Taking payment for albums through the app stores. Null unless PURCHASES switches it on. */
+  purchases: Purchases | null;
+}
+
+export interface Purchases {
+  /** PURCHASES=test: believes whatever the app says it bought. For development only. */
+  test: boolean;
+  /** The product IDs as created in App Store Connect and Play Console, the same in both. */
+  monthly: string;
+  yearly: string;
+  gift: string;
+  /** An App Store Connect in-app purchase key, for asking Apple about a purchase. */
+  apple: { issuerId: string; keyId: string; privateKey: string } | null;
+  /** A Google service account that may read the app's purchases. */
+  google: { clientEmail: string; privateKey: string } | null;
 }
 
 export interface Platform {
@@ -96,6 +111,27 @@ const list = (value: string | undefined) =>
     .filter(Boolean);
 
 /** Reads settings from environment variables (Node) or Worker vars (Cloudflare). All are optional. */
+function readPurchases(text: (name: string) => string): Purchases | null {
+  const mode = text('PURCHASES');
+  if (mode !== 'on' && mode !== 'test') return null;
+  let google: Purchases['google'] = null;
+  try {
+    const key = JSON.parse(text('GOOGLE_PLAY_KEY') || 'null') as { client_email?: unknown; private_key?: unknown } | null;
+    if (key && typeof key.client_email === 'string' && typeof key.private_key === 'string') google = { clientEmail: key.client_email, privateKey: key.private_key };
+  } catch {
+    console.error('GOOGLE_PLAY_KEY is not the JSON of a service account key, so Google Play purchases are off.');
+  }
+  const apple = text('APPLE_IAP_ISSUER') && text('APPLE_IAP_KEY_ID') && text('APPLE_IAP_KEY') ? { issuerId: text('APPLE_IAP_ISSUER'), keyId: text('APPLE_IAP_KEY_ID'), privateKey: text('APPLE_IAP_KEY') } : null;
+  return {
+    test: mode === 'test',
+    monthly: text('PLAN_MONTHLY_PRODUCT') || 'plan_monthly',
+    yearly: text('PLAN_YEARLY_PRODUCT') || 'plan_yearly',
+    gift: text('GIFT_PRODUCT') || 'gift_year',
+    apple,
+    google,
+  };
+}
+
 export function readConfig(vars: Record<string, unknown>): Config {
   const text = (name: string) => (typeof vars[name] === 'string' ? (vars[name] as string).trim() : '');
   const count = (name: string, fallback: number) => (/^\d+$/.test(text(name)) ? Number(text(name)) : fallback);
@@ -122,6 +158,7 @@ export function readConfig(vars: Record<string, unknown>): Config {
     reportWebhook: text('REPORT_WEBHOOK'),
     termsUrl: text('TERMS_URL'),
     privacyUrl: text('PRIVACY_URL'),
+    purchases: readPurchases(text),
     pushUrl: text('PUSH_URL') === 'off' ? '' : text('PUSH_URL') || 'https://exp.host/--/api/v2/push/send',
   };
 }

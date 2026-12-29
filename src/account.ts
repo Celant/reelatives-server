@@ -30,8 +30,15 @@ export function accountRoutes(app: Hono<AppEnv>, p: Platform) {
         return { id: member.album_id, name: member.album_name, role: member.role, deletesAlbum, media: media?.n ?? 0, people: people?.n ?? 0 };
       }),
     );
+    // Plans this person took out that the store will go on charging for: deleting an account cannot stop
+    // them, only the person can, in their app store account. The app says so before it asks.
+    const plans = await p.db.all<{ album_id: string; name: string; store: string }>(
+      "SELECT g.album_id, a.name, g.store FROM purchases g JOIN members m ON m.id = g.member_id JOIN albums a ON a.id = g.album_id WHERE m.account_id = ? AND g.kind = 'plan' AND g.expires_at > ?",
+      account.id,
+      now(),
+    );
     // Whoever runs the server is the way back in for everyone else, so they cannot delete themselves here.
-    return c.json({ canDelete: !account.isOwner, albums });
+    return c.json({ canDelete: !account.isOwner, albums, plans: plans.map((plan) => ({ albumId: plan.album_id, albumName: plan.name, store: plan.store })) });
   });
 
   /**

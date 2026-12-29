@@ -101,6 +101,12 @@ await step('a plan pays for an album and renews', async () => {
   assert.equal(again.usage.renews, true);
 });
 
+await step('the person paying for a plan is told so before deleting their account', async () => {
+  const preview = await get('/api/account', parent.secret);
+  assert.deepEqual(preview.plans, [{ albumId: other.id, albumName: 'Another', store: 'test' }]);
+  assert.deepEqual((await get('/api/account', grandma.secret)).plans, []);
+});
+
 await step('a gift on top of a plan starts when the plan’s paid time ends', async () => {
   const given = await buy(parent, other.id, { product: 'gift_year', ref: `gift:${run}-3` });
   near(given.usage.paidUntil, Date.now() + 395 * DAY, 'paid until');

@@ -798,6 +798,22 @@ await step('a relative adding something tells the parents once, and passing it o
     assert.doesNotMatch(toJune[0].body, /Josh|June|Pete/);
   }
 });
+await step('someone can switch off notifications of new photos for themselves, and back on', async () => {
+  const mine = async (secret, notifyNew, status = 200) => expectJson(await api(`/api/albums/${album.id}/me`, { method: 'PATCH', secret, body: { notifyNew } }), status);
+  assert.equal((await get(`/api/albums/${album.id}`, june.secret)).me.notifyNew, true);
+  await mine(june.secret, 'no', 400);
+  await mine(undefined, false, 401);
+  assert.equal((await mine(owner.secret, false)).me.notifyNew, false);
+  assert.equal((await get(`/api/albums/${album.id}`, owner.secret)).me.notifyNew, false);
+  assert.equal((await get(`/api/albums/${album.id}`, june.secret)).me.notifyNew, true, 'the choice is each person’s own');
+  const news = () => sent.filter((message) => message.to === 'ExponentPushToken[owner-phone]' && message.data.url === `/album/${album.id}`).length;
+  const before = news();
+  await addMedia(parent2.secret, { audience: 'everyone' });
+  if (capture) assert.equal(news(), before, 'switched off, a new photo says nothing');
+  await mine(owner.secret, true);
+  await addMedia(parent2.secret, { audience: 'everyone' });
+  if (capture) assert.equal(news(), before + 1, 'switched back on, it does');
+});
 
 // ---------- Recent and seen-by ----------
 await step('Recent lists new photos, comments on what you added and hearts on it, and opening it is remembered', async () => {

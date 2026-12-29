@@ -81,8 +81,8 @@ async function announce(p: Platform, row: MediaRow, actor: MemberRow): Promise<v
       : row.audience === 'admins'
         ? "m.role = 'admin'"
         : 'EXISTS (SELECT 1 FROM media_groups mg JOIN group_members gm ON gm.group_id = mg.group_id WHERE mg.media_id = ? AND gm.member_id = m.id)';
-  const people = await p.db.all<{ id: string }>(
-    `SELECT m.id FROM members m WHERE m.album_id = ? AND m.account_id IS NOT NULL AND m.id != ? AND ${who}`,
+  const people = await p.db.all<{ id: string; notify_new: number }>(
+    `SELECT m.id, m.notify_new FROM members m WHERE m.album_id = ? AND m.account_id IS NOT NULL AND m.id != ? AND ${who}`,
     row.album_id,
     actor.id,
     ...(row.audience === 'groups' ? [row.id] : []),
@@ -92,7 +92,9 @@ async function announce(p: Platform, row: MediaRow, actor: MemberRow): Promise<v
   if (row.waiting === 1) {
     await notify(p, ids, 'waiting', { title, body: `${actor.name ?? 'A relative'} added something for you to look at.`, url: `/album/${row.album_id}/waiting` });
   } else if (row.audience !== 'admins') {
-    await notify(p, ids, 'new', { title, body: 'There is something new to see.', url: `/album/${row.album_id}` });
+    // New photos are the one kind a person can switch off for themselves.
+    const wanting = people.filter((person) => person.notify_new === 1).map((person) => person.id);
+    await notify(p, wanting, 'new', { title, body: 'There is something new to see.', url: `/album/${row.album_id}` });
   }
 }
 

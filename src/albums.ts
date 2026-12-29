@@ -23,9 +23,11 @@ export interface MemberRow {
   joined_at: number | null;
   /** 1 for someone who came in through a review link. */
   guest: number;
+  /** 0 once they have asked not to be notified of new photos. */
+  notify_new: number;
 }
 
-const me = (m: MemberRow) => ({ id: m.id, name: m.name, role: m.role, canUpload: m.can_upload === 1, canComment: m.can_comment === 1, guest: m.guest === 1 });
+const me = (m: MemberRow) => ({ id: m.id, name: m.name, role: m.role, canUpload: m.can_upload === 1, canComment: m.can_comment === 1, guest: m.guest === 1, notifyNew: m.notify_new === 1 });
 
 /** The caller's own membership of an album. An album they are not in looks the same as one that does not exist. */
 export async function requireMember(p: Platform, c: Ctx, albumId: string): Promise<MemberRow> {
@@ -581,6 +583,15 @@ export function albumRoutes(app: Hono<AppEnv>, p: Platform) {
       ...[...chosen].map((groupId) => statement('INSERT INTO group_members (group_id, member_id) VALUES (?, ?)', groupId, member.id)),
     ]);
     return c.json({ memberId: member.id, groupIds: [...chosen] });
+  });
+
+  /** What someone has chosen for themselves in this album: whether new photos notify them. */
+  app.patch('/api/albums/:albumId/me', async (c) => {
+    const member = await requireMember(p, c, c.req.param('albumId'));
+    const body = await readJson<{ notifyNew?: unknown }>(c);
+    if (typeof body.notifyNew !== 'boolean') throw new HttpError(400, 'notifyNew must be true or false.');
+    await p.db.run('UPDATE members SET notify_new = ? WHERE id = ?', body.notifyNew ? 1 : 0, member.id);
+    return c.json({ me: me({ ...member, notify_new: body.notifyNew ? 1 : 0 }) });
   });
 
   /**

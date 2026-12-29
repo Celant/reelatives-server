@@ -1,5 +1,5 @@
 // Checks of a server that anyone may sign up on. Start one with small limits, for example:
-//   OPEN_SIGNUP=true FREE_PHOTOS=3 FREE_VIDEO_MINUTES=1 ADMIN_TOKEN=test SIGNUPS_PER_ADDRESS=2 SIGNUPS_PER_DAY=6 PUSH_URL=off node dist/server.mjs
+//   OPEN_SIGNUP=true DEVICE_CHECK=test FREE_PHOTOS=3 FREE_VIDEO_MINUTES=1 ADMIN_TOKEN=test SIGNUPS_PER_ADDRESS=2 SIGNUPS_PER_DAY=6 PUSH_URL=off node dist/server.mjs
 // Usage: node test/open.test.mjs [serverUrl] [adminToken]
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
@@ -76,12 +76,33 @@ const addVideo = async (secret, albumId, status = 201) => {
   return post(`/api/albums/${albumId}/media`, secret, { kind: 'video', width: 100, height: 100, durationMs: 40_000, fileUploadId: file.id, thumbUploadId: thumb.id }, status);
 };
 
+/** What a phone sends to show it is the published app. Empty on a server that does not ask. */
+const proof = async () => {
+  if (!info.deviceCheck) return {};
+  const challenge = await post('/api/signup/challenge');
+  return { challengeId: challenge.challengeId, device: { platform: 'test', token: b64url(sha256(`signup\n${challenge.nonce}`)) } };
+};
+
 let parent;
 let album;
 await step('signing up needs the terms agreed to', async () => {
   await post('/api/signup', undefined, { deviceName: 'Test phone' }, 400);
-  parent = await post('/api/signup', undefined, { deviceName: 'Test phone', acceptedTerms: true });
+  parent = await post('/api/signup', undefined, { deviceName: 'Test phone', acceptedTerms: true, ...(await proof()) });
   assert.equal((await get('/api/me', parent.secret)).account.canCreateAlbums, true);
+});
+await step('a phone has to prove it is the app, once per proof, where the server asks', async () => {
+  if (!info.deviceCheck) return;
+  assert.equal(info.deviceCheck.required, true);
+  // Nothing sent, as an older build or a script would.
+  assert.match((await post('/api/signup', undefined, { acceptedTerms: true }, 403)).error, /could not be checked/);
+  // A proof for some other challenge.
+  const made = await proof();
+  await post('/api/signup', undefined, { acceptedTerms: true, challengeId: made.challengeId, device: { platform: 'test', token: 'wrong' } }, 403);
+  // That attempt used the challenge up, so the right answer to it is now too late.
+  await post('/api/signup', undefined, { acceptedTerms: true, ...made }, 403);
+  // A proof of a kind this server has no way to check.
+  const android = await proof();
+  await post('/api/signup', undefined, { acceptedTerms: true, challengeId: android.challengeId, device: { platform: 'android', token: 'x'.repeat(40) } }, 403);
 });
 await step('each account gets one album, with or without a passkey', async () => {
   album = await post('/api/albums', parent.secret, { name: 'Ours', myName: 'Sam' });
@@ -149,13 +170,13 @@ await step('the only parent deleting their account deletes the album for everyon
 });
 await step('one network address can only start so many accounts in a day, and the whole server has a fuse', async () => {
   const from = (address) => ({ 'cf-connecting-ip': address });
-  await post('/api/signup', undefined, { acceptedTerms: true }, 201, from('203.0.113.7'));
-  await post('/api/signup', undefined, { acceptedTerms: true }, 201, from('203.0.113.7'));
-  await post('/api/signup', undefined, { acceptedTerms: true }, 403, from('203.0.113.7'));
-  await post('/api/signup', undefined, { acceptedTerms: true }, 201, from('203.0.113.8'));
-  await post('/api/signup', undefined, { acceptedTerms: true }, 201, from('203.0.113.9'));
-  await post('/api/signup', undefined, { acceptedTerms: true }, 201, from('203.0.113.10'));
-  await post('/api/signup', undefined, { acceptedTerms: true }, 503, from('203.0.113.11'));
+  await post('/api/signup', undefined, { acceptedTerms: true, ...(await proof()) }, 201, from('203.0.113.7'));
+  await post('/api/signup', undefined, { acceptedTerms: true, ...(await proof()) }, 201, from('203.0.113.7'));
+  await post('/api/signup', undefined, { acceptedTerms: true, ...(await proof()) }, 403, from('203.0.113.7'));
+  await post('/api/signup', undefined, { acceptedTerms: true, ...(await proof()) }, 201, from('203.0.113.8'));
+  await post('/api/signup', undefined, { acceptedTerms: true, ...(await proof()) }, 201, from('203.0.113.9'));
+  await post('/api/signup', undefined, { acceptedTerms: true, ...(await proof()) }, 201, from('203.0.113.10'));
+  await post('/api/signup', undefined, { acceptedTerms: true, ...(await proof()) }, 503, from('203.0.113.11'));
 });
 
 console.log(`\n${passed} checks passed.`);

@@ -80,6 +80,18 @@ export interface Config {
   privacyUrl: string;
   /** Taking payment for albums through the app stores. Null unless PURCHASES switches it on. */
   purchases: Purchases | null;
+  /** Asking a phone to prove it is the published app before it may sign up. Null unless DEVICE_CHECK switches it on. */
+  deviceCheck: DeviceCheck | null;
+}
+
+export interface DeviceCheck {
+  /**
+   * optional: a proof is checked when one is sent, and a phone that sends none is let through.
+   * required: no proof, no account. test: required, and believes a pretend proof. For development only.
+   */
+  mode: 'optional' | 'required' | 'test';
+  /** For Android: the Google Cloud project linked to the app in Play Console, and a service account that may use the Play Integrity API. */
+  google: { project: string; clientEmail: string; privateKey: string } | null;
 }
 
 export interface Purchases {
@@ -111,16 +123,28 @@ const list = (value: string | undefined) =>
     .filter(Boolean);
 
 /** Reads settings from environment variables (Node) or Worker vars (Cloudflare). All are optional. */
+function readGoogleKey(text: (name: string) => string): { clientEmail: string; privateKey: string } | null {
+  try {
+    const key = JSON.parse(text('GOOGLE_PLAY_KEY') || 'null') as { client_email?: unknown; private_key?: unknown } | null;
+    if (key && typeof key.client_email === 'string' && typeof key.private_key === 'string') return { clientEmail: key.client_email, privateKey: key.private_key };
+  } catch {
+    console.error('GOOGLE_PLAY_KEY is not the JSON of a service account key, so nothing that asks Google Play will work.');
+  }
+  return null;
+}
+
+function readDeviceCheck(text: (name: string) => string): DeviceCheck | null {
+  const mode = text('DEVICE_CHECK');
+  if (mode !== 'optional' && mode !== 'required' && mode !== 'test') return null;
+  const key = readGoogleKey(text);
+  const project = text('GOOGLE_CLOUD_PROJECT_NUMBER');
+  return { mode, google: key && /^\d+$/.test(project) ? { project, ...key } : null };
+}
+
 function readPurchases(text: (name: string) => string): Purchases | null {
   const mode = text('PURCHASES');
   if (mode !== 'on' && mode !== 'test') return null;
-  let google: Purchases['google'] = null;
-  try {
-    const key = JSON.parse(text('GOOGLE_PLAY_KEY') || 'null') as { client_email?: unknown; private_key?: unknown } | null;
-    if (key && typeof key.client_email === 'string' && typeof key.private_key === 'string') google = { clientEmail: key.client_email, privateKey: key.private_key };
-  } catch {
-    console.error('GOOGLE_PLAY_KEY is not the JSON of a service account key, so Google Play purchases are off.');
-  }
+  const google = readGoogleKey(text);
   const apple = text('APPLE_IAP_ISSUER') && text('APPLE_IAP_KEY_ID') && text('APPLE_IAP_KEY') ? { issuerId: text('APPLE_IAP_ISSUER'), keyId: text('APPLE_IAP_KEY_ID'), privateKey: text('APPLE_IAP_KEY') } : null;
   return {
     test: mode === 'test',
@@ -159,6 +183,8 @@ export function readConfig(vars: Record<string, unknown>): Config {
     termsUrl: text('TERMS_URL'),
     privacyUrl: text('PRIVACY_URL'),
     purchases: readPurchases(text),
+    // Only means anything where anyone can sign up.
+    deviceCheck: openSignup ? readDeviceCheck(text) : null,
     pushUrl: text('PUSH_URL') === 'off' ? '' : text('PUSH_URL') || 'https://exp.host/--/api/v2/push/send',
   };
 }

@@ -115,6 +115,15 @@ The server is not told by the stores when a plan renews. It asks instead: when a
 
 `PURCHASES=test` swaps the stores for a pretend one that believes the app, for development and for `test/purchases.test.mjs`. Never set it on a server with real albums.
 
+## Checking phones before sign-up
+
+On a server anyone can sign up on, `DEVICE_CHECK` asks each phone to prove it is the published app on a real phone before it may start an account. The phone gets a statement from Apple (App Attest) or Google (Play Integrity) about a one-time value from this server, and sends it with the sign-up. It is asked for once, and nothing about the phone is kept. Joining by invite is never checked.
+
+- `optional`: a proof is checked when one is sent, and a wrong one is refused. A phone that sends none is let through. Use this until everyone has a build of the app that sends one.
+- `required`: no proof, no account. Phones that cannot be checked (an Android phone without Google Play, a build of the app you compiled yourself) cannot sign up.
+
+iPhones need nothing set up here: the check is tied to `APPLE_APP_ID`. For Android, link a Google Cloud project to the app in Play Console (Test and release, App integrity), switch on the Play Integrity API in that project, and give a service account in it the "Service Account User" role. Set `GOOGLE_CLOUD_PROJECT_NUMBER` to the project's number and `GOOGLE_PLAY_KEY` to the service account's JSON key. Until both are set, Android phones send no proof.
+
 ## Settings
 
 Environment variables for Node and Docker; `vars` in `wrangler.jsonc` on Cloudflare. All are optional.
@@ -133,9 +142,11 @@ Environment variables for Node and Docker; `vars` in `wrangler.jsonc` on Cloudfl
 | `ALBUM_BYTES` | no limit | An extra ceiling on a free album, in bytes, if you want one. |
 | `SIGNUPS_PER_ADDRESS` | `10` | How many accounts one network address may start in a day. Counted only where the platform reports the address (Cloudflare). |
 | `SIGNUPS_PER_DAY` | `300` | How many accounts the whole server accepts in a day. A fuse against a flood. |
+| `DEVICE_CHECK` | off | `optional` or `required`: phones prove they are the published app before signing up, as described above. |
+| `GOOGLE_CLOUD_PROJECT_NUMBER` | none | The number of the Google Cloud project linked to the app in Play Console. Needed to check Android phones. |
 | `PURCHASES` | off | `on` takes payment for albums through the app stores, as described above. |
 | `APPLE_IAP_ISSUER`, `APPLE_IAP_KEY_ID`, `APPLE_IAP_KEY` | none | An App Store Connect in-app purchase key. Without it, purchases made on iPhone are turned away. |
-| `GOOGLE_PLAY_KEY` | none | The JSON key of a Google service account that can read the app's purchases. Without it, purchases made on Android are turned away. |
+| `GOOGLE_PLAY_KEY` | none | The JSON key of a Google service account. Used to read the app's purchases and to check Android phones, whichever of the two is switched on. |
 | `PLAN_MONTHLY_PRODUCT`, `PLAN_YEARLY_PRODUCT`, `GIFT_PRODUCT` | `plan_monthly`, `plan_yearly`, `gift_year` | The product IDs as created in the stores. |
 | `REPORT_WEBHOOK` | none | A chat or notification webhook that is sent `{"text": "..."}` when a report arrives for the server. It says only that one is waiting. |
 | `TERMS_URL`, `PRIVACY_URL` | none | Shown to someone before they sign up. |
@@ -154,6 +165,7 @@ Environment variables for Node and Docker; `vars` in `wrangler.jsonc` on Cloudfl
 | `src/node.ts`, `src/adapters/sqlite.ts`, `src/adapters/disk.ts` | The Node entry and its adapters. |
 | `src/auth.ts` | Device secrets, invites, joining. |
 | `src/albums.ts` | Albums, children, groups, members, and who may see whom. |
+| `src/device.ts` | The device check: Apple's App Attest and Google's Play Integrity. |
 | `src/passkeys.ts` | Passkeys on a domain shared by every server. The comment at the top explains the design. |
 | `src/uploads.ts` | Uploads in parts, and downloads. |
 | `src/pages.ts` | Discovery, the first-run page, the invite link page and the app-link files. |
@@ -173,7 +185,7 @@ npm run dev          # the Worker, at http://localhost:8787
 npm test             # in another terminal: 69 end-to-end checks
 ```
 
-`npm test` drives a running server through the whole flow: owner set-up, an album with children and groups, named and unnamed invites, who can see whom, an interrupted upload, and a software passkey. `node test/open.test.mjs <url>` checks a server that anyone may sign up on; the file says how to start one. Point `npm test` at any server with `node test/e2e.test.mjs <url> <admin-token>`. It passes against the Worker, the Node process and the Docker image.
+`npm test` drives a running server through the whole flow: owner set-up, an album with children and groups, named and unnamed invites, who can see whom, an interrupted upload, and a software passkey. `node test/device.test.mjs` checks the device check against Apple's published example and needs no server. `node test/open.test.mjs <url>` checks a server that anyone may sign up on; the file says how to start one. Point `npm test` at any server with `node test/e2e.test.mjs <url> <admin-token>`. It passes against the Worker, the Node process and the Docker image.
 
 `npm run typecheck` checks the shared code twice, once against each runtime's types.
 

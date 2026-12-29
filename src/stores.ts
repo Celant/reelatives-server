@@ -118,14 +118,16 @@ async function appleExpiry(p: Platform, keys: NonNullable<Purchases['apple']>, r
 
 // ---- Google ----
 
-let googleToken: { email: string; value: string; expiresAt: number } | null = null;
+const googleTokens = new Map<string, { value: string; expiresAt: number }>();
 
-async function googleAccess(keys: NonNullable<Purchases['google']>): Promise<string> {
-  if (googleToken && googleToken.email === keys.clientEmail && googleToken.expiresAt > now() + 60_000) return googleToken.value;
+/** A short-lived token for one of Google's APIs, in the name of the service account. Kept until it is about to run out. */
+export async function googleAccess(keys: { clientEmail: string; privateKey: string }, scope = 'https://www.googleapis.com/auth/androidpublisher'): Promise<string> {
+  const cached = googleTokens.get(`${keys.clientEmail} ${scope}`);
+  if (cached && cached.expiresAt > now() + 60_000) return cached.value;
   const at = Math.floor(now() / 1000);
   const assertion = await signedJwt(
     { alg: 'RS256', typ: 'JWT' },
-    { iss: keys.clientEmail, scope: 'https://www.googleapis.com/auth/androidpublisher', aud: 'https://oauth2.googleapis.com/token', iat: at, exp: at + 600 },
+    { iss: keys.clientEmail, scope, aud: 'https://oauth2.googleapis.com/token', iat: at, exp: at + 600 },
     keys.privateKey,
     { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
     'RSASSA-PKCS1-v1_5',
@@ -140,8 +142,8 @@ async function googleAccess(keys: NonNullable<Purchases['google']>): Promise<str
     console.error('Google refused the service account key. Check GOOGLE_PLAY_KEY.');
     throw unavailable();
   }
-  googleToken = { email: keys.clientEmail, value: body.access_token, expiresAt: now() + (body.expires_in ?? 600) * 1000 };
-  return googleToken.value;
+  googleTokens.set(`${keys.clientEmail} ${scope}`, { value: body.access_token, expiresAt: now() + (body.expires_in ?? 600) * 1000 });
+  return body.access_token;
 }
 
 async function google(p: Platform, keys: NonNullable<Purchases['google']>, path: string, method: 'GET' | 'POST' = 'GET'): Promise<Record<string, unknown> | null> {

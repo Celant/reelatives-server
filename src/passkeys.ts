@@ -40,7 +40,7 @@ async function boundChallenge(p: Platform, c: Ctx, nonce: string): Promise<strin
   return base64url(await sha256(`${serverOrigin(p, c)}\n${nonce}`));
 }
 
-async function issueChallenge(p: Platform, accountId: string | null): Promise<{ challengeId: string; nonce: string }> {
+export async function issueChallenge(p: Platform, accountId: string | null): Promise<{ challengeId: string; nonce: string }> {
   const challengeId = newId();
   const nonce = randomToken(32);
   await p.db.run('INSERT INTO challenges (id, nonce, account_id, expires_at) VALUES (?, ?, ?, ?)', challengeId, nonce, accountId, now() + CHALLENGE_LIFETIME_MS);
@@ -48,7 +48,7 @@ async function issueChallenge(p: Platform, accountId: string | null): Promise<{ 
 }
 
 /** A challenge can be spent once, whether or not verification then succeeds. */
-async function spendChallenge(p: Platform, challengeId: unknown): Promise<{ nonce: string; account_id: string | null }> {
+export async function spendChallenge(p: Platform, challengeId: unknown): Promise<{ nonce: string; account_id: string | null }> {
   if (typeof challengeId !== 'string') throw new HttpError(400, 'challengeId is required.');
   const row = await p.db.first<{ nonce: string; account_id: string | null }>(
     'DELETE FROM challenges WHERE id = ? AND expires_at >= ? RETURNING nonce, account_id',

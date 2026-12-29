@@ -267,6 +267,8 @@ export function pageRoutes(app: Hono<AppEnv>, p: Platform) {
       // What a free album holds. Null where there is no limit, which is every family's own server.
       free: p.config.openSignup ? { photos: p.config.freePhotos, videoMinutes: p.config.freeVideoMs === null ? null : p.config.freeVideoMs / 60_000 } : null,
       albumBytes: p.config.albumBytes,
+      // Set when a phone should prove it is the published app before signing up, with what an Android phone needs to do that.
+      deviceCheck: p.config.deviceCheck ? { required: p.config.deviceCheck.mode !== 'optional', androidProject: p.config.deviceCheck.google?.project ?? null } : null,
       // The products an album can be paid for with, as the app stores know them. Null where no payment is taken.
       // `stores` is where payment can be checked from here, so the app offers it only on phones that use one of them.
       purchases: p.config.purchases

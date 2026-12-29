@@ -22,6 +22,7 @@
   },
   "dependencies": {
     "@hono/node-server": "^2.1.11",
+    "@peculiar/x509": "^2.2.0",
     "@simplewebauthn/server": "^14.1.0",
     "hono": "^5.0.0",
     "qrcode-generator": "^2.0.4"

@@ -1,5 +1,7 @@
 import type { Hono } from 'hono';
 
+import { checkDevice } from './device';
+import { issueChallenge, spendChallenge } from './passkeys';
 import { type Platform, type Statement, statement } from './platform';
 import { type Account, type AppEnv, cleanText, type Ctx, HttpError, inviteLink, newId, now, randomToken, readJson, sha256Hex } from './util';
 
@@ -210,10 +212,21 @@ export function authRoutes(app: Hono<AppEnv>, p: Platform) {
   });
 
   /** On a server that is open to the public, anyone may start an account and then an album. */
+  /** A one-time value for the phone to have vouched for, when the server checks phones before sign-up. */
+  app.post('/api/signup/challenge', async (c) => {
+    if (!p.config.openSignup || !p.config.deviceCheck) throw new HttpError(404, 'Not found.');
+    return c.json(await issueChallenge(p, null), 201);
+  });
+
   app.post('/api/signup', async (c) => {
     if (!p.config.openSignup) throw new HttpError(403, 'This server is not open for new albums.');
-    const body = await readJson<{ deviceName?: unknown; acceptedTerms?: unknown }>(c);
+    const body = await readJson<{ deviceName?: unknown; acceptedTerms?: unknown; device?: unknown; challengeId?: unknown }>(c);
     if (body.acceptedTerms !== true) throw new HttpError(400, 'Agree to the terms to continue.');
+    if (p.config.deviceCheck) {
+      // A challenge is spent whether or not the proof holds, so one proof can never be tried twice.
+      const nonce = typeof body.challengeId === 'string' ? (await spendChallenge(p, body.challengeId).catch(() => null))?.nonce ?? null : null;
+      await checkDevice(p, body.device, nonce);
+    }
     const counted = await allowSignup(p, c);
     const accountId = newId();
     await p.db.batch([statement('INSERT INTO accounts (id, is_owner, created_at, terms_at) VALUES (?, 0, ?, ?)', accountId, now(), now()), counted]);

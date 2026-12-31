@@ -119,7 +119,7 @@ The server is not told by the stores when a plan renews. It asks instead: when a
 
 On a server anyone can sign up on, `DEVICE_CHECK` asks each phone to prove it is the published app on a real phone before it may start an account. The phone gets a statement from Apple (App Attest) or Google (Play Integrity) about a one-time value from this server, and sends it with the sign-up. It is asked for once, and nothing about the phone is kept. Joining by invite is never checked.
 
-- `optional`: a proof is checked when one is sent, and a wrong one is refused. A phone that sends none is let through. Use this until everyone has a build of the app that sends one.
+- `optional`: a proof is checked when one is sent and the result is written to the log (`device check: ios passed`), but nobody is turned away. Use this until everyone has a build of the app that sends one and the log shows real phones passing.
 - `required`: no proof, no account. Phones that cannot be checked (an Android phone without Google Play, a build of the app you compiled yourself) cannot sign up.
 
 iPhones need nothing set up here: the check is tied to `APPLE_APP_ID`. For Android, link a Google Cloud project to the app in Play Console (Test and release, App integrity), switch on the Play Integrity API in that project, and give a service account in it the "Service Account User" and "Service Usage Consumer" roles. Set `GOOGLE_CLOUD_PROJECT_NUMBER` to the project's number and `GOOGLE_PLAY_KEY` to the service account's JSON key. Until both are set, Android phones send no proof.

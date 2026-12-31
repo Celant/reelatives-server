@@ -159,6 +159,7 @@ export async function checkDevice(p: Platform, proof: unknown, nonce: string | n
     throw refused();
   }
   let ok = false;
+  let failure: unknown = null;
   try {
     if (sent.platform === 'ios' && typeof sent.keyId === 'string' && typeof sent.attestation === 'string') {
       ok = await verifyAppAttest({ attestation: sent.attestation, keyId: sent.keyId, clientData: new Uint8Array(await sha256(deviceChallenge(nonce))), appId: p.config.appleAppId, at: now() });
@@ -168,9 +169,13 @@ export async function checkDevice(p: Platform, proof: unknown, nonce: string | n
       ok = sent.token === (await requestHash(nonce));
     }
   } catch (error) {
-    if (error instanceof HttpError) throw error;
-    ok = false;
+    failure = error;
   }
-  // A proof that was sent and is wrong is refused even while the check is optional.
-  if (!ok) throw refused();
+  // Every result is logged, so the logs show whether real phones pass before the check is made required.
+  console.log(`device check: ${String(sent.platform)} ${ok ? 'passed' : 'failed'}${failure ? ` (${failure instanceof Error ? failure.message : String(failure)})` : ''}`);
+  if (ok) return;
+  // While the check is optional nobody is turned away by it: a fault in the check must not stop sign-ups.
+  if (check.mode === 'optional') return;
+  if (failure instanceof HttpError) throw failure;
+  throw refused();
 }
